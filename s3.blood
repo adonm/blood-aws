@@ -120,6 +120,28 @@ priv fn extract_xml_tag(xml: str, start_at: u64, tag: str) -> Option<(str, u64)>
     .Some((slice.to_owned(), b + close.len()))
 }
 
+priv fn extract_xml_tag_with_attrs(xml: str, start_at: u64, tag: str) -> Option<(str, u64)> {
+    if extract_xml_tag(xml, start_at, tag) is .Some(res) {
+        return .Some(res)
+    }
+    let open_prefix = "<$tag "
+    let close = "</$tag>"
+    let a = (try xml.find_from(open_prefix, start_at)).ok() ?? return .None
+    let gt = (try xml.find_from(">", a + open_prefix.len())).ok() ?? return .None
+    let val_start = gt + 1
+    let b = (try xml.find_from(close, val_start)).ok() ?? return .None
+    let slice: view str = xml[val_start..b]
+    .Some((slice.to_owned(), b + close.len()))
+}
+
+priv fn escape_xml(s: str) -> str {
+    s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+}
+
 priv fn unescape_xml(s: str) -> str {
     s.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -230,4 +252,632 @@ pub fn build_complete_multipart_xml(parts: [(u64, str)]) -> str {
     }
     out.push_str("</CompleteMultipartUpload>")
     out.to_str() ?? ""
+}
+
+// ── S3 Signed Request Builders ───────────────────────────────────────────────
+
+/// Signed S3 HTTP request ready to execute with an HTTP client.
+@derive(Eq, Show)
+pub struct SignedS3Request {
+    pub method: str
+    pub url: str
+    pub host: str
+    pub path: str
+    pub query: str
+    pub headers: SignedHeaders
+    pub extra_headers: Vec<(str, str)>
+}
+
+/// Optional parameters for `s3_get_object_request`.
+@derive(Eq, Show)
+pub struct S3GetObjectOptions {
+    pub range: str = ""
+    pub version_id: str = ""
+    pub if_none_match: str = ""
+    pub extra_headers: Vec<(str, str)> = []
+}
+
+/// Optional parameters for `s3_put_object_request`.
+@derive(Eq, Show)
+pub struct S3PutObjectOptions {
+    pub content_type: str = ""
+    pub content_md5: str = ""
+    pub cache_control: str = ""
+    pub extra_headers: Vec<(str, str)> = []
+}
+
+/// Optional query parameters for `s3_list_objects_v2_request`.
+@derive(Eq, Show)
+pub struct ListObjectsV2Options {
+    pub prefix: str = ""
+    pub delimiter: str = ""
+    pub continuation_token: str = ""
+    pub start_after: str = ""
+    pub max_keys: u64 = 0
+}
+
+priv fn resolve_s3_endpoint_target(
+    bucket: str,
+    key: str,
+    config: S3UrlConfig,
+) -> (str, str, str, str) {
+    let proto = if config.use_ssl { "https" } else { "http" }
+    let raw_reg = config.aws_region.trim()
+    let signing_region = if raw_reg.is_empty() { "us-east-1" } else { raw_reg.clone() }
+    let ep = config.endpoint.trim()
+
+    let scheme = proto
+    let host = ""
+    let base_prefix = ""
+    if ep.is_empty() {
+        let s3_host = if raw_reg.is_empty() {
+            "s3.amazonaws.com"
+        } else {
+            "s3.$raw_reg.amazonaws.com"
+        }
+        host = if config.path_style { s3_host } else { "$bucket.$s3_host" }
+    } else {
+        let end = ep.len()
+        while end > 0 && ep.byte(end - 1) == '/' {
+            end -= 1
+        }
+        let clean: str = {
+            let cv: view str = ep[0..end]
+            cv.to_owned()
+        }
+        let authority_and_path = if clean.starts_with("https://") {
+            scheme = "https"
+            let rv: view str = clean[8..]
+            rv.to_owned()
+        } else if clean.starts_with("http://") {
+            scheme = "http"
+            let rv: view str = clean[7..]
+            rv.to_owned()
+        } else {
+            clean
+        }
+        if (try authority_and_path.find("/")).ok() is .Some(slash) {
+            let h: view str = authority_and_path[0..slash]
+            let p: view str = authority_and_path[slash..]
+            host = if config.path_style { h.to_owned() } else { "$bucket.${h.to_owned()}" }
+            base_prefix = p.to_owned()
+        } else {
+            host = if config.path_style {
+                authority_and_path
+            } else {
+                "$bucket.$authority_and_path"
+            }
+        }
+    }
+
+    let raw_path = if config.path_style {
+        if key.is_empty() {
+            "$base_prefix/$bucket"
+        } else {
+            "$base_prefix/$bucket/$key"
+        }
+    } else if key.is_empty() {
+        if base_prefix.is_empty() { "/" } else { "$base_prefix/" }
+    } else {
+        "$base_prefix/$key"
+    }
+    (scheme, host, raw_path, signing_region)
+}
+
+priv fn build_signed_s3_request(
+    method: str,
+    bucket: str,
+    key: str,
+    query_pairs: [(str, str)],
+    payload: PayloadHash,
+    extra_headers: Vec<(str, str)>,
+    config: S3UrlConfig,
+    amz_date: str,
+    creds: Credentials,
+) -> SignedS3Request {
+    let (scheme, host, raw_path, signing_region) = resolve_s3_endpoint_target(bucket, key, config)
+    let canon_path = canonical_uri_path(raw_path)
+    let canon_query = canonical_query_from_pairs(query_pairs)
+    let url = if canon_query.is_empty() {
+        "$scheme://$host$canon_path"
+    } else {
+        "$scheme://$host$canon_path?$canon_query"
+    }
+    let headers = sign_v4_with_canonical_query(
+        SigV4Request {
+            method: method.clone()
+            service: "s3"
+            aws_region: signing_region
+            host: host.clone()
+            path: raw_path
+            query: ""
+            payload_sha256: payload.to_header_value()
+            amz_date: amz_date.clone()
+            extra_headers: extra_headers.clone()
+        },
+        canon_query,
+        creds,
+    )
+    SignedS3Request {
+        method: method.clone()
+        url
+        host
+        path: canon_path
+        query: canon_query
+        headers
+        extra_headers: extra_headers.clone()
+    }
+}
+
+/// Build a SigV4-signed S3 `GetObject` request (`GET`).
+pub fn s3_get_object_request(
+    bucket: str,
+    key: str,
+    config: S3UrlConfig,
+    amz_date: str,
+    creds: Credentials,
+    options: S3GetObjectOptions,
+) -> SignedS3Request {
+    let extra: Vec<(str, str)> = []
+    if !options.range.trim().is_empty() {
+        extra.push(("Range", options.range.trim()))
+    }
+    if !options.if_none_match.trim().is_empty() {
+        extra.push(("If-None-Match", options.if_none_match.trim()))
+    }
+    for h in options.extra_headers {
+        extra.push((h.0.clone(), h.1.clone()))
+    }
+    let query_pairs: Vec<(str, str)> = []
+    if !options.version_id.trim().is_empty() {
+        query_pairs.push(("versionId", options.version_id.trim()))
+    }
+    build_signed_s3_request(
+        "GET",
+        bucket,
+        key,
+        query_pairs.view_of(),
+        PayloadHash.empty(),
+        extra,
+        config,
+        amz_date,
+        creds,
+    )
+}
+
+/// Build a SigV4-signed S3 `HeadObject` request (`HEAD`).
+pub fn s3_head_object_request(
+    bucket: str,
+    key: str,
+    config: S3UrlConfig,
+    amz_date: str,
+    creds: Credentials,
+) -> SignedS3Request {
+    let empty_q: Vec<(str, str)> = []
+    build_signed_s3_request(
+        "HEAD",
+        bucket,
+        key,
+        empty_q.view_of(),
+        PayloadHash.empty(),
+        [],
+        config,
+        amz_date,
+        creds,
+    )
+}
+
+/// Build a SigV4-signed S3 `PutObject` request (`PUT`) supporting `.Hashed(bytes)`,
+/// `.Unsigned` (`UNSIGNED-PAYLOAD`), or `.Prehashed(hex)` payload modes.
+pub fn s3_put_object_request(
+    bucket: str,
+    key: str,
+    payload: PayloadHash,
+    config: S3UrlConfig,
+    amz_date: str,
+    creds: Credentials,
+    options: S3PutObjectOptions,
+) -> SignedS3Request {
+    let extra: Vec<(str, str)> = []
+    if !options.content_type.trim().is_empty() {
+        extra.push(("Content-Type", options.content_type.trim()))
+    }
+    if !options.content_md5.trim().is_empty() {
+        extra.push(("Content-MD5", options.content_md5.trim()))
+    }
+    if !options.cache_control.trim().is_empty() {
+        extra.push(("Cache-Control", options.cache_control.trim()))
+    }
+    for h in options.extra_headers {
+        extra.push((h.0.clone(), h.1.clone()))
+    }
+    let empty_q: Vec<(str, str)> = []
+    build_signed_s3_request(
+        "PUT",
+        bucket,
+        key,
+        empty_q.view_of(),
+        payload,
+        extra,
+        config,
+        amz_date,
+        creds,
+    )
+}
+
+/// Build a SigV4-signed S3 `DeleteObject` request (`DELETE`).
+pub fn s3_delete_object_request(
+    bucket: str,
+    key: str,
+    config: S3UrlConfig,
+    amz_date: str,
+    creds: Credentials,
+) -> SignedS3Request {
+    let empty_q: Vec<(str, str)> = []
+    build_signed_s3_request(
+        "DELETE",
+        bucket,
+        key,
+        empty_q.view_of(),
+        PayloadHash.empty(),
+        [],
+        config,
+        amz_date,
+        creds,
+    )
+}
+
+/// Build a SigV4-signed S3 `ListObjectsV2` request (`GET /<bucket>?list-type=2&...`).
+pub fn s3_list_objects_v2_request(
+    bucket: str,
+    config: S3UrlConfig,
+    amz_date: str,
+    creds: Credentials,
+    options: ListObjectsV2Options,
+) -> SignedS3Request {
+    let query_pairs: Vec<(str, str)> = [("list-type", "2")]
+    if !options.prefix.is_empty() {
+        query_pairs.push(("prefix", options.prefix.clone()))
+    }
+    if !options.delimiter.is_empty() {
+        query_pairs.push(("delimiter", options.delimiter.clone()))
+    }
+    if !options.continuation_token.is_empty() {
+        query_pairs.push(("continuation-token", options.continuation_token.clone()))
+    }
+    if !options.start_after.is_empty() {
+        query_pairs.push(("start-after", options.start_after.clone()))
+    }
+    if options.max_keys > 0 {
+        query_pairs.push(("max-keys", "${options.max_keys}"))
+    }
+    build_signed_s3_request(
+        "GET",
+        bucket,
+        "",
+        query_pairs.view_of(),
+        PayloadHash.empty(),
+        [],
+        config,
+        amz_date,
+        creds,
+    )
+}
+
+/// Generate a SigV4 query-string presigned URL for an S3 object operation (`GET`, `PUT`, `HEAD`, `DELETE`).
+pub fn s3_presign_object_url(
+    method: str,
+    bucket: str,
+    key: str,
+    config: S3UrlConfig,
+    amz_date: str,
+    expires_secs: u64,
+    creds: Credentials,
+) -> PresignedUrl fails { Error } {
+    let (scheme, host, raw_path, signing_region) = resolve_s3_endpoint_target(bucket, key, config)
+    presign_v4(
+        PresignV4Request {
+            method: method.clone()
+            service: "s3"
+            aws_region: signing_region
+            host
+            path: raw_path
+            amz_date: amz_date.clone()
+            expires_secs
+            scheme
+            payload: .Unsigned
+        },
+        creds,
+    )?
+}
+
+// ── S3 DeleteObjects Batch XML Helpers ───────────────────────────────────────
+
+/// One deleted object entry returned by an S3 `DeleteObjects` response.
+@derive(Eq, Show)
+pub struct S3DeletedObject {
+    pub key: str
+    pub version_id: str = ""
+    pub delete_marker: bool = false
+    pub delete_marker_version_id: str = ""
+}
+
+/// One per-object error entry returned by an S3 `DeleteObjects` response.
+@derive(Eq, Show)
+pub struct S3DeleteError {
+    pub key: str
+    pub version_id: str = ""
+    pub code: str
+    pub message: str
+}
+
+/// Parsed S3 `DeleteObjects` (`<DeleteResult>`) XML response.
+@derive(Eq, Show)
+pub struct DeleteObjectsResult {
+    pub deleted: Vec<S3DeletedObject>
+    pub errors: Vec<S3DeleteError>
+}
+
+/// Return true if a per-key `DeleteObjects` error code is transient/retryable.
+pub fn S3DeleteError.is_retryable(e: S3DeleteError) -> bool {
+    is_retryable_aws_error_code(e.code)
+}
+
+/// Build an S3 `DeleteObjects` (`POST /?delete`) XML request payload with XML-escaped keys.
+pub fn build_delete_objects_xml(keys: [str], quiet: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#)
+    if quiet {
+        out.push_str("<Quiet>true</Quiet>")
+    }
+    for key in keys {
+        out.push_str("<Object><Key>")
+        out.push_str(escape_xml(key))
+        out.push_str("</Key></Object>")
+    }
+    out.push_str("</Delete>")
+    out.to_str() ?? ""
+}
+
+/// Parse an S3 `DeleteObjects` (`<DeleteResult>`) XML response body into deleted keys and errors.
+pub fn parse_delete_objects_xml(xml_bytes: [u8]) -> DeleteObjectsResult {
+    let xml = std.text.from_utf8_lossy(xml_bytes)
+    let deleted: Vec<S3DeletedObject> = []
+    let errors: Vec<S3DeleteError> = []
+
+    let dpos: u64 = 0
+    while extract_xml_tag(xml, dpos, "Deleted") is .Some((block, next_pos)) {
+        let key = if extract_xml_tag(block, 0, "Key") is .Some((k, _)) {
+            unescape_xml(k)
+        } else {
+            ""
+        }
+        let version_id = if extract_xml_tag(block, 0, "VersionId") is .Some((v, _)) {
+            unescape_xml(v.trim())
+        } else {
+            ""
+        }
+        let delete_marker = if extract_xml_tag(block, 0, "DeleteMarker") is .Some((v, _)) {
+            v.trim() == "true"
+        } else {
+            false
+        }
+        let delete_marker_version_id =
+            if extract_xml_tag(block, 0, "DeleteMarkerVersionId") is .Some((v, _)) {
+                unescape_xml(v.trim())
+            } else {
+                ""
+            }
+        if !key.is_empty() {
+            deleted.push(S3DeletedObject {
+                key
+                version_id
+                delete_marker
+                delete_marker_version_id
+            })
+        }
+        dpos = next_pos
+    }
+
+    let epos: u64 = 0
+    while extract_xml_tag(xml, epos, "Error") is .Some((block, next_pos)) {
+        let key = if extract_xml_tag(block, 0, "Key") is .Some((k, _)) {
+            unescape_xml(k)
+        } else {
+            ""
+        }
+        let version_id = if extract_xml_tag(block, 0, "VersionId") is .Some((v, _)) {
+            unescape_xml(v.trim())
+        } else {
+            ""
+        }
+        let code = if extract_xml_tag(block, 0, "Code") is .Some((c, _)) {
+            unescape_xml(c.trim())
+        } else {
+            ""
+        }
+        let message = if extract_xml_tag(block, 0, "Message") is .Some((m, _)) {
+            unescape_xml(m.trim())
+        } else {
+            ""
+        }
+        if !key.is_empty() || !code.is_empty() {
+            errors.push(S3DeleteError { key, version_id, code, message })
+        }
+        epos = next_pos
+    }
+
+    DeleteObjectsResult { deleted, errors }
+}
+
+// ── S3 XML Error Parser & Retryability Classification ────────────────────────
+
+/// Structured AWS S3 XML error response (`<Error><Code>...</Code>...</Error>`).
+@derive(Eq, Show)
+pub struct S3XmlError {
+    pub code: str
+    pub message: str
+    pub request_id: str
+    pub host_id: str
+}
+
+/// High-level AWS HTTP/XML error category for typed retry and error handling.
+@derive(Copy, Eq, Show)
+pub enum AwsErrorKind {
+    Throttled
+    TransientServer
+    Timeout
+    NotFound
+    Auth
+    ClientError
+}
+
+/// Return true if an `AwsErrorKind` represents a transient condition safe to retry with backoff.
+pub fn AwsErrorKind.is_retryable(k: AwsErrorKind) -> bool {
+    match k {
+        .Throttled => true
+        .TransientServer => true
+        .Timeout => true
+        .NotFound => false
+        .Auth => false
+        .ClientError => false
+    }
+}
+
+/// Parse an AWS S3 `<Error>` XML response body into a structured `S3XmlError`.
+pub fn parse_s3_error_xml(xml_bytes: [u8]) -> S3XmlError fails { Error } {
+    let xml = std.text.from_utf8_lossy(xml_bytes)
+    let .Some((block, _)) = extract_xml_tag_with_attrs(xml, 0, "Error") else {
+        fail .InvalidResponse { message: "S3 XML error response missing <Error>" }
+    }
+    let .Some((raw_code, _)) = extract_xml_tag(block, 0, "Code") else {
+        fail .InvalidResponse { message: "S3 XML error response missing <Code>" }
+    }
+    let code = unescape_xml(raw_code.trim())
+    if code.is_empty() {
+        fail .InvalidResponse { message: "S3 XML error response has empty <Code>" }
+    }
+    let message = if extract_xml_tag(block, 0, "Message") is .Some((m, _)) {
+        unescape_xml(m.trim())
+    } else {
+        ""
+    }
+    let request_id = if extract_xml_tag(block, 0, "RequestId") is .Some((r, _)) {
+        unescape_xml(r.trim())
+    } else if extract_xml_tag(block, 0, "RequestID") is .Some((r, _)) {
+        unescape_xml(r.trim())
+    } else {
+        ""
+    }
+    let host_id = if extract_xml_tag(block, 0, "HostId") is .Some((h, _)) {
+        unescape_xml(h.trim())
+    } else {
+        ""
+    }
+    S3XmlError {
+        code
+        message
+        request_id
+        host_id
+    }
+}
+
+/// Return true if an HTTP status code from AWS is transient/retryable (`408`, `429`, `500`, `502`, `503`, `504`).
+pub fn is_retryable_http_status(status: u16) -> bool {
+    status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+priv fn is_throttling_aws_error_code(code: str) -> bool {
+    code == "SlowDown"
+        || code == "Throttling"
+        || code == "ThrottlingException"
+        || code == "TooManyRequestsException"
+        || code == "RequestThrottled"
+        || code == "RequestLimitExceeded"
+        || code == "BandwidthLimitExceeded"
+}
+
+/// Return true if an AWS XML/API error `Code` represents a transient or throttled error safe to retry.
+pub fn is_retryable_aws_error_code(code: str) -> bool {
+    is_throttling_aws_error_code(code)
+        || code == "RequestTimeout"
+        || code == "InternalError"
+        || code == "ServiceUnavailable"
+        || code == "PriorRequestNotComplete"
+}
+
+/// Classify an AWS HTTP status code and optional error `Code` into an `AwsErrorKind`.
+pub fn classify_aws_error(http_status: u16, code: str) -> AwsErrorKind {
+    if is_throttling_aws_error_code(code) || http_status == 429 {
+        return .Throttled
+    }
+    if code == "RequestTimeout" || http_status == 408 {
+        return .Timeout
+    }
+    if code == "InternalError"
+        || code == "ServiceUnavailable"
+        || code == "PriorRequestNotComplete"
+        || http_status == 500
+        || http_status == 502
+        || http_status == 503
+        || http_status == 504
+    {
+        return .TransientServer
+    }
+    if code == "NoSuchKey"
+        || code == "NoSuchBucket"
+        || code == "NoSuchUpload"
+        || code == "NoSuchVersion"
+        || code == "NotFound"
+        || http_status == 404
+    {
+        return .NotFound
+    }
+    if code == "AccessDenied"
+        || code == "InvalidAccessKeyId"
+        || code == "SignatureDoesNotMatch"
+        || code == "ExpiredToken"
+        || code == "InvalidToken"
+        || code == "AccountProblem"
+        || http_status == 401
+        || http_status == 403
+    {
+        return .Auth
+    }
+    .ClientError
+}
+
+/// Return true if this `S3XmlError` has a retryable AWS error code.
+pub fn S3XmlError.is_retryable(e: S3XmlError) -> bool {
+    is_retryable_aws_error_code(e.code)
+}
+
+/// Return true if this `S3XmlError` indicates AWS rate-limiting / throttling.
+pub fn S3XmlError.is_throttled(e: S3XmlError) -> bool {
+    is_throttling_aws_error_code(e.code)
+}
+
+/// Return true if this `S3XmlError` indicates a missing S3 key, bucket, upload, or version.
+pub fn S3XmlError.is_not_found(e: S3XmlError) -> bool {
+    e.code == "NoSuchKey"
+        || e.code == "NoSuchBucket"
+        || e.code == "NoSuchUpload"
+        || e.code == "NoSuchVersion"
+        || e.code == "NotFound"
+}
+
+/// Classify an `S3XmlError` together with its HTTP status code.
+pub fn S3XmlError.classify(e: S3XmlError, http_status: u16) -> AwsErrorKind {
+    classify_aws_error(http_status, e.code)
+}
+
+/// Return true if an AWS HTTP response (status code and optional parsed `S3XmlError`) should be retried.
+pub fn is_retryable_aws_response(http_status: u16, xml_error: Option<S3XmlError>) -> bool {
+    if is_retryable_http_status(http_status) {
+        return true
+    }
+    if xml_error is .Some(err) {
+        return err.is_retryable()
+    }
+    false
 }

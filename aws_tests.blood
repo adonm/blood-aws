@@ -535,3 +535,515 @@ test "pbt xml and s3tables json parsers never trap on arbitrary bytes" {
         got_uid == uid
     }
 }
+
+// ── SigV4 Presigned URLs (`presign_v4`) Tests ────────────────────────────────
+
+test "aws presign_v4 matches official amazon s3 presigned getobject test vector" {
+    // Official AWS Signature Version 4 S3 Query-Parameter Presigned URL Test Vector:
+    //   GET /test.txt
+    //   Host: examplebucket.s3.amazonaws.com
+    //   Date: 20130524T000000Z, Expires: 86400, Payload: UNSIGNED-PAYLOAD
+    let creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE"
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    }
+    let presigned = presign_v4(
+        PresignV4Request {
+            method: "GET"
+            service: "s3"
+            aws_region: "us-east-1"
+            host: "examplebucket.s3.amazonaws.com"
+            path: "/test.txt"
+            amz_date: "20130524T000000Z"
+            expires_secs: 86400
+        },
+        creds,
+    )?
+    let expected_sig = "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+    let expected_url = "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=$expected_sig"
+    assert presigned.signature == expected_sig
+    assert presigned.signed_headers == "host"
+    assert presigned.expires_secs == 86400
+    assert presigned.url == expected_url
+
+    // Convenience S3 presign helper matches bit-for-bit on virtual-hosted S3 default endpoint.
+    let via_s3 = s3_presign_object_url(
+        "GET",
+        "examplebucket",
+        "test.txt",
+        S3UrlConfig { path_style: false },
+        "20130524T000000Z",
+        86400,
+        creds,
+    )?
+    assert via_s3 == presigned
+}
+
+test "presign_v4 sts token extra headers custom query and expiry validation" {
+    let creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE"
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        session_token: "FwoGZXIvYXdzE/token+1="
+    }
+    let p = presign_v4(
+        PresignV4Request {
+            method: "PUT"
+            service: "s3"
+            aws_region: "us-west-2"
+            host: "lake.s3.us-west-2.amazonaws.com"
+            path: "/raw/my file.parquet"
+            query: "versionId=v1&X-Amz-Expires=1&response-content-disposition=attachment"
+            amz_date: "20261223T120000Z"
+            expires_secs: MAX_PRESIGN_EXPIRES_SECS
+            extra_headers: [("Content-Type", "application/octet-stream"), ("Host", "ignored")]
+        },
+        creds,
+    )?
+    assert p.signed_headers == "content-type;host"
+    assert p.expires_secs == 604800
+    assert p.url.starts_with("https://lake.s3.us-west-2.amazonaws.com/raw/my%20file.parquet?")
+    assert !p.url.contains("%2520")
+    assert p.query.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256")
+    assert p.query.contains("X-Amz-Expires=604800")
+    assert p.query.contains("X-Amz-Security-Token=FwoGZXIvYXdzE%2Ftoken%2B1%3D")
+    assert p.query.contains("X-Amz-SignedHeaders=content-type%3Bhost")
+    assert p.query.contains("response-content-disposition=attachment")
+    assert p.query.contains("versionId=v1")
+    assert p.query.ends_with("&X-Amz-Signature=${p.signature}")
+    assert is_lower_hex_64(p.signature)
+
+    // Bounds & validation checks
+    let base_creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE"
+        secret_access_key: "secret"
+    }
+    let min_ok = presign_v4(
+        PresignV4Request {
+            method: "GET"
+            aws_region: "us-east-1"
+            host: "b.s3.amazonaws.com"
+            path: "/k"
+            amz_date: "20261223T000000Z"
+            expires_secs: 1
+        },
+        base_creds,
+    )?
+    assert min_ok.expires_secs == 1
+
+    assert (try presign_v4(
+        PresignV4Request {
+            method: "GET"
+            aws_region: "us-east-1"
+            host: "b.s3.amazonaws.com"
+            path: "/k"
+            amz_date: "20261223T000000Z"
+            expires_secs: 0
+        },
+        base_creds,
+    )).is_err()
+    assert (try presign_v4(
+        PresignV4Request {
+            method: "GET"
+            aws_region: "us-east-1"
+            host: "b.s3.amazonaws.com"
+            path: "/k"
+            amz_date: "20261223T000000Z"
+            expires_secs: 604801
+        },
+        base_creds,
+    )).is_err()
+    assert (try presign_v4(
+        PresignV4Request {
+            method: "GET"
+            aws_region: "us-east-1"
+            host: "b.s3.amazonaws.com"
+            path: "/k"
+            amz_date: "2026-12-23"
+            expires_secs: 60
+        },
+        base_creds,
+    )).is_err()
+    assert (try presign_v4(
+        PresignV4Request {
+            method: "GET"
+            aws_region: "us-east-1"
+            host: "b.s3.amazonaws.com"
+            path: "/k"
+            amz_date: "20261223T000000Z"
+            expires_secs: 60
+            scheme: "ftp"
+        },
+        base_creds,
+    )).is_err()
+    assert (try presign_v4(
+        PresignV4Request {
+            method: "GET"
+            aws_region: "us-east-1"
+            host: "b.s3.amazonaws.com"
+            path: "/k"
+            amz_date: "20261223T000000Z"
+            expires_secs: 60
+        },
+        Credentials { access_key_id: "", secret_access_key: "secret" },
+    )).is_err()
+    assert Error.message(.InvalidRequest { reason: "bad expiry" }).contains("invalid AWS request")
+}
+
+// ── PayloadHash & Typed S3 Request Builders Tests ────────────────────────────
+
+test "payload hash modes and signed s3 request builders" {
+    let creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE"
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    }
+
+    // PayloadHash modes
+    let body = std.bytes.of_str("hello parquet world")
+    let expected_sha = sha256_hex(body.view_of())
+    assert PayloadHash.empty().to_header_value() == EMPTY_PAYLOAD_SHA256
+    assert PayloadHash.Unsigned.to_header_value() == UNSIGNED_PAYLOAD
+    assert PayloadHash.Hashed(body.clone()).to_header_value() == expected_sha
+    assert PayloadHash.Prehashed(expected_sha.clone()).to_header_value() == expected_sha
+
+    // s3_get_object_request matches official AWS S3 GetObject SigV4 vector
+    let get_vec = s3_get_object_request(
+        "examplebucket",
+        "test.txt",
+        S3UrlConfig { path_style: false },
+        "20130524T000000Z",
+        creds,
+        S3GetObjectOptions { range: "bytes=0-9" },
+    )
+    assert get_vec.method == "GET"
+    assert get_vec.url == "https://examplebucket.s3.amazonaws.com/test.txt"
+    assert get_vec.headers.authorization
+        == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+
+    // Key with spaces is single-encoded (never double-encoded %2520) and query versionId is signed
+    let get_v = s3_get_object_request(
+        "my-lake",
+        "events/part 0.parquet",
+        S3UrlConfig { aws_region: "us-west-2", path_style: true },
+        "20261223T000000Z",
+        creds,
+        S3GetObjectOptions { version_id: "ver/1", if_none_match: "\"etag\"" },
+    )
+    assert get_v.url == "https://s3.us-west-2.amazonaws.com/my-lake/events/part%200.parquet?versionId=ver%2F1"
+    assert !get_v.url.contains("%2520")
+    assert get_v.headers.signed_headers.contains("if-none-match")
+
+    // HeadObject & DeleteObject
+    let head_req = s3_head_object_request(
+        "my-lake",
+        "data/file.parquet",
+        S3UrlConfig { endpoint: "http://127.0.0.1:9000/", path_style: true, use_ssl: false },
+        "20261223T000000Z",
+        creds,
+    )
+    assert head_req.method == "HEAD"
+    assert head_req.url == "http://127.0.0.1:9000/my-lake/data/file.parquet"
+    assert head_req.host == "127.0.0.1:9000"
+    assert head_req.headers.x_amz_content_sha256 == EMPTY_PAYLOAD_SHA256
+
+    let del_req = s3_delete_object_request(
+        "my-lake",
+        "data/old.parquet",
+        S3UrlConfig { aws_region: "eu-west-1", path_style: false },
+        "20261223T000000Z",
+        creds,
+    )
+    assert del_req.method == "DELETE"
+    assert del_req.url == "https://my-lake.s3.eu-west-1.amazonaws.com/data/old.parquet"
+    assert del_req.headers.authorization.contains("/eu-west-1/s3/aws4_request")
+
+    // PutObject with .Hashed, .Prehashed, and .Unsigned
+    let put_opts = S3PutObjectOptions {
+        content_type: "application/vnd.apache.parquet"
+        cache_control: "max-age=3600"
+    }
+    let put_hashed = s3_put_object_request(
+        "my-lake",
+        "data/new.parquet",
+        .Hashed(body),
+        S3UrlConfig { aws_region: "us-east-1", path_style: false },
+        "20261223T000000Z",
+        creds,
+        put_opts,
+    )
+    let put_prehashed = s3_put_object_request(
+        "my-lake",
+        "data/new.parquet",
+        .Prehashed(expected_sha.clone()),
+        S3UrlConfig { aws_region: "us-east-1", path_style: false },
+        "20261223T000000Z",
+        creds,
+        put_opts,
+    )
+    assert put_hashed == put_prehashed
+    assert put_hashed.headers.x_amz_content_sha256 == expected_sha
+    assert put_hashed.headers.signed_headers.contains("cache-control")
+    assert put_hashed.headers.signed_headers.contains("content-type")
+
+    let put_unsigned = s3_put_object_request(
+        "my-lake",
+        "data/huge.parquet",
+        .Unsigned,
+        S3UrlConfig { aws_region: "us-east-1", path_style: false },
+        "20261223T000000Z",
+        creds,
+        S3PutObjectOptions {},
+    )
+    assert put_unsigned.headers.x_amz_content_sha256 == UNSIGNED_PAYLOAD
+
+    // ListObjectsV2 with base64 continuation token containing +, /, =
+    let list_req = s3_list_objects_v2_request(
+        "my-lake",
+        S3UrlConfig { aws_region: "us-west-2", path_style: false },
+        "20261223T000000Z",
+        creds,
+        ListObjectsV2Options {
+            prefix: "events/2026/"
+            delimiter: "/"
+            continuation_token: "1ueGcxLPRx1Tr/XYExHnhbY+abc=="
+            max_keys: 500
+        },
+    )
+    assert list_req.method == "GET"
+    assert list_req.path == "/"
+    assert list_req.query
+        == "continuation-token=1ueGcxLPRx1Tr%2FXYExHnhbY%2Babc%3D%3D&delimiter=%2F&list-type=2&max-keys=500&prefix=events%2F2026%2F"
+    assert list_req.url == "https://my-lake.s3.us-west-2.amazonaws.com/?${list_req.query}"
+}
+
+// ── DeleteObjects XML & S3 Error XML / Retryability Tests ────────────────────
+
+test "s3 delete_objects xml builder and response parser" {
+    let xml = build_delete_objects_xml(["a/1.parquet", "b/x&y<z>.parquet"], true)
+    assert xml
+        == r#"<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>true</Quiet><Object><Key>a/1.parquet</Key></Object><Object><Key>b/x&amp;y&lt;z&gt;.parquet</Key></Object></Delete>"#
+
+    let xml_verbose = build_delete_objects_xml(["only.txt"], false)
+    assert !xml_verbose.contains("<Quiet>")
+    assert xml_verbose.contains("<Object><Key>only.txt</Key></Object>")
+
+    let resp_str = r#"<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>a/1.parquet</Key><VersionId>v1</VersionId><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>dm9</DeleteMarkerVersionId></Deleted><Error><Key>b/x&amp;y.parquet</Key><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error><Error><Key>c/secret.parquet</Key><Code>AccessDenied</Code><Message>Access Denied</Message></Error></DeleteResult>"#
+    let parsed = parse_delete_objects_xml(std.bytes.of_str(resp_str).view_of())
+    assert parsed.deleted.len() == 1
+    assert parsed.deleted[0].key == "a/1.parquet"
+    assert parsed.deleted[0].version_id == "v1"
+    assert parsed.deleted[0].delete_marker
+    assert parsed.deleted[0].delete_marker_version_id == "dm9"
+    assert parsed.errors.len() == 2
+    assert parsed.errors[0].key == "b/x&y.parquet"
+    assert parsed.errors[0].code == "SlowDown"
+    assert parsed.errors[0].is_retryable()
+    assert parsed.errors[1].key == "c/secret.parquet"
+    assert parsed.errors[1].code == "AccessDenied"
+    assert !parsed.errors[1].is_retryable()
+}
+
+test "s3 error xml parser and retryability classification" {
+    let slow_xml = std.bytes.of_str(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message><RequestId>4442587FB7D0A2F9</RequestId><HostId>eftixk72aD6Ap51TnqcoF8eFidJG9Z/2mkiDFu8yU9AS1ed4OpIszj7UDNEHGran</HostId></Error>"#,
+    )
+    let err = parse_s3_error_xml(slow_xml.view_of())?
+    assert err.code == "SlowDown"
+    assert err.message == "Please reduce your request rate."
+    assert err.request_id == "4442587FB7D0A2F9"
+    assert err.host_id == "eftixk72aD6Ap51TnqcoF8eFidJG9Z/2mkiDFu8yU9AS1ed4OpIszj7UDNEHGran"
+    assert err.is_retryable()
+    assert err.is_throttled()
+    assert !err.is_not_found()
+    assert err.classify(503) == .Throttled
+    assert err.classify(503).is_retryable()
+
+    // Error tag with XML attributes and RequestID capitalization
+    let not_found_xml = std.bytes.of_str(
+        r#"<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>NoSuchKey</Code><Message>The specified key &apos;a&amp;b&apos; does not exist.</Message><RequestID>REQ123</RequestID></Error>"#,
+    )
+    let nf = parse_s3_error_xml(not_found_xml.view_of())?
+    assert nf.code == "NoSuchKey"
+    assert nf.message == "The specified key 'a&b' does not exist."
+    assert nf.request_id == "REQ123"
+    assert nf.host_id == ""
+    assert !nf.is_retryable()
+    assert !nf.is_throttled()
+    assert nf.is_not_found()
+    assert nf.classify(404) == .NotFound
+    assert !nf.classify(404).is_retryable()
+
+    // Invalid XML error responses fail cleanly
+    assert (try parse_s3_error_xml(b"<Ok/>")).is_err()
+    assert (try parse_s3_error_xml(b"<Error><Message>no code</Message></Error>")).is_err()
+    assert (try parse_s3_error_xml(b"<Error><Code>   </Code></Error>")).is_err()
+
+    // HTTP status classification
+    assert is_retryable_http_status(408)
+    assert is_retryable_http_status(429)
+    assert is_retryable_http_status(500)
+    assert is_retryable_http_status(502)
+    assert is_retryable_http_status(503)
+    assert is_retryable_http_status(504)
+    assert !is_retryable_http_status(200)
+    assert !is_retryable_http_status(400)
+    assert !is_retryable_http_status(401)
+    assert !is_retryable_http_status(403)
+    assert !is_retryable_http_status(404)
+
+    // AWS error code classification
+    assert is_retryable_aws_error_code("SlowDown")
+    assert is_retryable_aws_error_code("RequestTimeout")
+    assert is_retryable_aws_error_code("InternalError")
+    assert is_retryable_aws_error_code("ServiceUnavailable")
+    assert is_retryable_aws_error_code("ThrottlingException")
+    assert is_retryable_aws_error_code("TooManyRequestsException")
+    assert !is_retryable_aws_error_code("NoSuchKey")
+    assert !is_retryable_aws_error_code("AccessDenied")
+    assert !is_retryable_aws_error_code("SignatureDoesNotMatch")
+
+    assert classify_aws_error(429, "") == .Throttled
+    assert classify_aws_error(400, "RequestTimeout") == .Timeout
+    assert classify_aws_error(500, "InternalError") == .TransientServer
+    assert classify_aws_error(503, "ServiceUnavailable") == .TransientServer
+    assert classify_aws_error(403, "AccessDenied") == .Auth
+    assert classify_aws_error(400, "InvalidArgument") == .ClientError
+    assert AwsErrorKind.Timeout.is_retryable()
+    assert AwsErrorKind.TransientServer.is_retryable()
+    assert !AwsErrorKind.Auth.is_retryable()
+    assert !AwsErrorKind.ClientError.is_retryable()
+
+    // Combined HTTP status + inline S3 XML error (e.g. HTTP 200 with inline InternalError)
+    let inline_internal = S3XmlError {
+        code: "InternalError"
+        message: "We encountered an internal error."
+        request_id: "R1"
+        host_id: "H1"
+    }
+    assert is_retryable_aws_response(200, .Some(inline_internal))
+    assert is_retryable_aws_response(503, .None)
+    assert !is_retryable_aws_response(404, .Some(nf))
+    assert !is_retryable_aws_response(200, .None)
+}
+
+// ── Property-Based Tests for Presign, PayloadHash & Error/Delete XML ─────────
+
+test "pbt presign_v4 bounds determinism and payload hash equivalence" {
+    verify.property(verify.TrialOptions { seed: 20261224, trials: 120, name: "presign_and_payload_invariants" }) { mut t =>
+        let bucket = draw_ident(mut t, 12)
+        let key = "${draw_ident(mut t, 8)}/${draw_ident(mut t, 8)}"
+        let reg = draw_ident(mut t, 10)
+        let host = "$bucket.s3.$reg.amazonaws.com"
+        let ts = t.uint_span(0, 4102444799)
+        let amz_date = format_amz_date(ts)
+        let expires = t.uint_span(1, MAX_PRESIGN_EXPIRES_SECS)
+        let creds = Credentials {
+            access_key_id: draw_ident(mut t, 16)
+            secret_access_key: draw_ident(mut t, 24)
+            session_token: if t.bool() { draw_ident(mut t, 12) } else { "" }
+        }
+        let k1 = "a_${draw_ident(mut t, 5)}"
+        let v1 = draw_ident(mut t, 6)
+        let k2 = "b_${draw_ident(mut t, 5)}"
+        let v2 = draw_ident(mut t, 6)
+
+        let .Ok(p1) = (try presign_v4(
+            PresignV4Request {
+                method: "GET"
+                aws_region: reg.clone()
+                host: host.clone()
+                path: "/$key"
+                query: "$k1=$v1&$k2=$v2"
+                amz_date: amz_date.clone()
+                expires_secs: expires
+                extra_headers: [("X-B", v2.clone()), ("X-A", v1.clone())]
+            },
+            creds,
+        )) else { return false }
+        let .Ok(p2) = (try presign_v4(
+            PresignV4Request {
+                method: "GET"
+                aws_region: reg.clone()
+                host: host.clone()
+                path: key.clone()
+                query: "$k2=$v2&$k1=$v1"
+                amz_date: amz_date.clone()
+                expires_secs: expires
+                extra_headers: [("x-a", v1), ("x-b", v2)]
+            },
+            creds,
+        )) else { return false }
+
+        if p1 != p2 { return false }
+        if !p1.url.starts_with("https://$host/") { return false }
+        if !is_lower_hex_64(p1.signature) { return false }
+        if !p1.query.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256") { return false }
+        if !p1.query.contains("X-Amz-Expires=$expires") { return false }
+        if !creds.session_token.is_empty() && !p1.query.contains("X-Amz-Security-Token=") {
+            return false
+        }
+
+        // Out-of-bounds expiry always fails
+        let bad_exp = if t.bool() { 0 } else { MAX_PRESIGN_EXPIRES_SECS + t.uint_span(1, 100000) }
+        let bad_res = try presign_v4(
+            PresignV4Request {
+                method: "GET"
+                aws_region: reg.clone()
+                host
+                path: "/$key"
+                amz_date: amz_date.clone()
+                expires_secs: bad_exp
+            },
+            creds,
+        )
+        if !bad_res.is_err() { return false }
+
+        // PayloadHash.Hashed(bytes) == PayloadHash.Prehashed(sha256_hex(bytes)) for s3_put_object_request
+        let body = t.bytes(64)
+        let pre = sha256_hex(body.view_of())
+        let cfg = S3UrlConfig { aws_region: reg, path_style: t.bool() }
+        let r_hashed = s3_put_object_request(
+            bucket,
+            key,
+            .Hashed(body),
+            cfg,
+            amz_date,
+            creds,
+            S3PutObjectOptions {},
+        )
+        let r_pre = s3_put_object_request(
+            bucket,
+            key,
+            .Prehashed(pre),
+            cfg,
+            amz_date,
+            creds,
+            S3PutObjectOptions {},
+        )
+        r_hashed == r_pre
+    }
+}
+
+test "pbt delete_objects and s3_error xml fuzz safety and round-trip" {
+    verify.property(verify.TrialOptions { seed: 7777, trials: 120, name: "s3_delete_error_xml_safety" }) { mut t =>
+        let raw = t.bytes(96)
+        let _ = parse_delete_objects_xml(raw.view_of())
+        let _ = try parse_s3_error_xml(raw.view_of())
+
+        // Round-trip XML-escaped keys & messages containing XML special characters
+        let k_raw = "${draw_ident(mut t, 6)}&<\"'>${draw_ident(mut t, 6)}"
+        let xml_req = build_delete_objects_xml([k_raw.clone()], t.bool())
+        if xml_req.contains("<Key>$k_raw</Key>") { return false }
+
+        let esc_k = escape_xml(k_raw)
+        let del_resp = "<DeleteResult><Deleted><Key>$esc_k</Key></Deleted></DeleteResult>"
+        let parsed_del = parse_delete_objects_xml(std.bytes.of_str(del_resp).view_of())
+        if parsed_del.deleted.len() != 1 || parsed_del.deleted[0].key != k_raw { return false }
+
+        let code = draw_ident(mut t, 12)
+        let err_xml = "<Error><Code>$code</Code><Message>$esc_k</Message><RequestId>R1</RequestId><HostId>H1</HostId></Error>"
+        let .Ok(parsed_err) = (try parse_s3_error_xml(std.bytes.of_str(err_xml).view_of())) else {
+            return false
+        }
+        parsed_err.code == code && parsed_err.message == k_raw
+    }
+}
