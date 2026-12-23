@@ -1,0 +1,537 @@
+namespace aws
+
+// ── AWS SigV4 Official Test Vector & Unit Tests ──────────────────────────────
+
+test "aws sigv4 matches official amazon s3 getobject test vector" {
+    // Official AWS Signature Version 4 S3 Example Test Vector (docs.aws.amazon.com):
+    //   GET /test.txt HTTP/1.1
+    //   Host: examplebucket.s3.amazonaws.com
+    //   Range: bytes=0-9
+    //   x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    //   x-amz-date: 20130524T000000Z
+    let creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE"
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    }
+    let req = SigV4Request {
+        method: "GET"
+        service: "s3"
+        aws_region: "us-east-1"
+        host: "examplebucket.s3.amazonaws.com"
+        path: "/test.txt"
+        query: ""
+        payload_sha256: EMPTY_PAYLOAD_SHA256
+        amz_date: "20130524T000000Z"
+        extra_headers: [("Range", "bytes=0-9")]
+    }
+    let signed = sign_v4(req, creds)
+    assert signed.signed_headers == "host;range;x-amz-content-sha256;x-amz-date"
+    assert signed.authorization
+        == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    assert signed.x_amz_date == "20130524T000000Z"
+    assert signed.x_amz_content_sha256 == EMPTY_PAYLOAD_SHA256
+    assert signed.x_amz_security_token == ""
+    assert signed.host == "examplebucket.s3.amazonaws.com"
+    assert format_amz_date(1369353600) == "20130524T000000Z"
+}
+
+test "sigv4 sha256 uri encoding date formatting query sorting and header deduplication" {
+    assert sha256_hex(b"") == EMPTY_PAYLOAD_SHA256
+    assert aws_uri_encode("/bucket/a b/c~d-e_f.g", false) == "/bucket/a%20b/c~d-e_f.g"
+    assert aws_uri_encode("arn:aws:s3tables:us-east-1:123456789012:bucket/lake", true)
+        == "arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Flake"
+    assert format_amz_date(0) == "19700101T000000Z"
+    assert format_amz_date(1709251199) == "20240229T235959Z"
+
+    let creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE"
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        session_token: "sts-tok-1"
+    }
+    let r1 = sign_v4(
+        SigV4Request {
+            method: "GET"
+            service: "s3"
+            aws_region: "us-east-1"
+            host: "example.s3.amazonaws.com"
+            path: "dir/file.parquet"
+            query: "prefix=a/b&list-type=2&delimiter=/"
+            payload_sha256: UNSIGNED_PAYLOAD
+            amz_date: "20261223T120000Z"
+            extra_headers: [
+                ("Host", "ignored-dup"),
+                ("X-Amz-Date", "ignored-dup"),
+                ("X-Amz-Content-Sha256", "ignored-dup"),
+                ("X-Amz-Security-Token", "ignored-dup"),
+                ("X-Custom-B", "2"),
+                ("x-custom-a", "1"),
+            ]
+        },
+        creds,
+    )
+    let r2 = sign_v4(
+        SigV4Request {
+            method: "GET"
+            service: "s3"
+            aws_region: "us-east-1"
+            host: "example.s3.amazonaws.com"
+            path: "/dir/file.parquet"
+            query: "delimiter=/&list-type=2&prefix=a/b"
+            payload_sha256: UNSIGNED_PAYLOAD
+            amz_date: "20261223T120000Z"
+            extra_headers: [("x-custom-a", "1"), ("x-custom-b", "2")]
+        },
+        creds,
+    )
+    assert r1 == r2
+    assert r1.signed_headers == "host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-custom-a;x-custom-b"
+    assert r1.x_amz_security_token == "sts-tok-1"
+}
+
+// ── S3 URI, ListObjectsV2 XML & Multipart XML Tests ──────────────────────────
+
+test "s3 uri parsing and http url formatting" {
+    let u1 = S3Uri.parse("s3://overture/theme=buildings/part-0.parquet")?
+    assert u1.scheme == "s3"
+    assert u1.bucket == "overture"
+    assert u1.key == "theme=buildings/part-0.parquet"
+    assert u1.to_http_url(S3UrlConfig {}) == "https://s3.amazonaws.com/overture/theme=buildings/part-0.parquet"
+    assert u1.to_http_url(S3UrlConfig { aws_region: "us-west-2", path_style: false })
+        == "https://overture.s3.us-west-2.amazonaws.com/theme=buildings/part-0.parquet"
+    assert u1.to_http_url(S3UrlConfig { endpoint: "127.0.0.1:9000", path_style: true, use_ssl: false })
+        == "http://127.0.0.1:9000/overture/theme=buildings/part-0.parquet"
+    assert u1.to_http_url(S3UrlConfig { endpoint: "https://minio.internal/", path_style: false })
+        == "https://overture.minio.internal/theme=buildings/part-0.parquet"
+
+    let u2 = S3Uri.parse("  S3A://my-lake/prefix/file.csv  ")?
+    assert u2.scheme == "s3a"
+    assert u2.bucket == "my-lake"
+    assert u2.key == "prefix/file.csv"
+
+    let u3 = S3Uri.parse("s3n://bucket-only")?
+    assert u3.scheme == "s3n"
+    assert u3.bucket == "bucket-only"
+    assert u3.key == ""
+
+    assert (try S3Uri.parse("")).is_err()
+    assert (try S3Uri.parse("s3://")).is_err()
+    assert (try S3Uri.parse("s3:///no-bucket")).is_err()
+    assert (try S3Uri.parse("https://example.com/key")).is_err()
+    assert (try S3Uri.parse("gs://bucket/key")).is_err()
+}
+
+test "s3 listobjectsv2 xml and multipart xml helpers" {
+    let xml_str = r#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok&amp;123</NextContinuationToken><Contents><Key>events/a&amp;lt;b.parquet</Key><Size>1048576</Size><ETag>&quot;abc123&quot;</ETag></Contents><CommonPrefixes><Prefix>events/2026/</Prefix></CommonPrefixes></ListBucketResult>"#
+    let xml = std.bytes.of_str(xml_str)
+    let list = parse_list_objects_v2_xml(xml.view_of())
+    assert list.is_truncated
+    assert list.next_continuation_token == "tok&123"
+    assert list.objects.len() == 1
+    assert list.objects[0].key == "events/a&lt;b.parquet"
+    assert list.objects[0].size == 1048576
+    assert list.objects[0].etag == "\"abc123\""
+    assert list.common_prefixes.len() == 1
+    assert list.common_prefixes[0] == "events/2026/"
+
+    let init_xml = std.bytes.of_str(
+        r#"<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>lake</Bucket><Key>big.parquet</Key><UploadId>up-123&amp;456</UploadId></InitiateMultipartUploadResult>"#,
+    )
+    let upload_id = parse_initiate_multipart_upload_id(init_xml.view_of())?
+    assert upload_id == "up-123&456"
+    assert (try parse_initiate_multipart_upload_id(b"<InitiateMultipartUploadResult/>")).is_err()
+
+    let complete_xml = build_complete_multipart_xml([
+        (1, "\"etag1\""),
+        (2, "\"etag2\""),
+    ])
+    assert complete_xml
+        == "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"etag1\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"etag2\"</ETag></Part></CompleteMultipartUpload>"
+}
+
+// ── Amazon S3 Tables ARN, Control Plane & Iceberg REST Tests ─────────────────
+
+test "s3tables arn control plane iceberg rest requests and json parsing" {
+    let arn = S3TableBucketArn.parse("arn:aws:s3tables:us-west-2:123456789012:bucket/analytics-lake")?
+    assert arn.partition == "aws"
+    assert arn.aws_region == "us-west-2"
+    assert arn.account_id == "123456789012"
+    assert arn.bucket_name == "analytics-lake"
+    assert arn.control_host() == "s3tables.us-west-2.amazonaws.com"
+
+    let creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE"
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        session_token: "IQoJb3JpZ2luX2Vj"
+    }
+    let (url, signed) = build_s3tables_get_table_request(arn, "sales", "orders", "20261223T000000Z", creds)
+    assert url.starts_with("https://s3tables.us-west-2.amazonaws.com/get-table?name=orders&namespace=sales&tableBucketARN=arn%3Aaws%3As3tables")
+    assert signed.authorization.contains("/us-west-2/s3tables/aws4_request")
+    assert signed.signed_headers.contains("x-amz-security-token")
+
+    let local_ep = S3TablesEndpoint { endpoint: "http://127.0.0.1:4566/", use_ssl: false }
+    let (local_url, local_sig) = build_s3tables_get_table_request_with_endpoint(
+        arn,
+        "sales",
+        "orders",
+        "20261223T000000Z",
+        creds,
+        local_ep,
+    )
+    assert local_url.starts_with("http://127.0.0.1:4566/get-table?name=orders&namespace=sales")
+    assert local_sig.host == "127.0.0.1:4566"
+
+    let (rest_url, rest_sig) = build_s3tables_iceberg_load_table_request(
+        arn,
+        "sales",
+        "orders",
+        "20261223T000000Z",
+        creds,
+    )
+    assert rest_url.starts_with("https://s3tables.us-west-2.amazonaws.com/iceberg/v1/arn%3Aaws%3As3tables")
+    assert rest_url.ends_with("/namespaces/sales/tables/orders")
+    assert rest_sig.authorization.contains("/us-west-2/s3tables/aws4_request")
+
+    let (ns_url, _) = build_s3tables_list_namespaces_request(arn, "20261223T000000Z", creds, S3TablesEndpoint {})
+    assert ns_url.starts_with("https://s3tables.us-west-2.amazonaws.com/namespaces/arn%3Aaws%3As3tables")
+
+    let (tbl_url, _) = build_s3tables_list_tables_request(arn, "sales", "20261223T000000Z", creds, S3TablesEndpoint {})
+    assert tbl_url.ends_with("?namespace=sales")
+
+    let resp_str = r#"{"tableARN":"arn:aws:s3tables:us-west-2:123456789012:bucket/analytics-lake/table/uuid-1","name":"orders","namespace":["sales"],"versionToken":"v9","metadataLocation":"s3://analytics-lake-internal/metadata/00009-abc.metadata.json","warehouseLocation":"s3://analytics-lake-internal","format":"ICEBERG"}"#
+    let resp_json = std.bytes.of_str(resp_str)
+    let info = parse_s3table_info_json(resp_json.view_of())?
+    assert info.name == "orders"
+    assert info.namespace_name == "sales"
+    assert info.metadata_location == "s3://analytics-lake-internal/metadata/00009-abc.metadata.json"
+    assert info.warehouse_location == "s3://analytics-lake-internal"
+    assert info.version_token == "v9"
+    assert info.format == "ICEBERG"
+
+    let rest_resp = std.bytes.of_str(r#"{"metadata-location":"s3://wh/meta/v2.metadata.json","namespace":"bronze"}"#)
+    let rest_info = parse_s3table_info_json(rest_resp.view_of())?
+    assert rest_info.metadata_location == "s3://wh/meta/v2.metadata.json"
+    assert rest_info.namespace_name == "bronze"
+    assert (try parse_s3table_info_json(b"{}")).is_err()
+
+    let ns_json = std.bytes.of_str(r#"{"namespaces":[{"namespace":["analytics"]},{"namespace":"raw"}]}"#)
+    let namespaces = parse_s3tables_namespaces_json(ns_json.view_of())
+    assert namespaces.len() == 2
+    assert namespaces[0] == "analytics"
+    assert namespaces[1] == "raw"
+
+    let tbls_json = std.bytes.of_str(
+        r#"{"tables":[{"name":"orders","namespace":["analytics"],"tableARN":"arn:aws:s3tables:us-west-2:123:bucket/b/table/1","format":"ICEBERG"}]}"#,
+    )
+    let tables = parse_s3tables_list_tables_json(tbls_json.view_of())
+    assert tables.len() == 1
+    assert tables[0].name == "orders"
+    assert tables[0].namespace_name == "analytics"
+
+    assert (try S3TableBucketArn.parse("arn:aws:s3:::not-s3tables")).is_err()
+    assert (try S3TableBucketArn.parse("arn:aws:s3tables:us-east-1:123:bucket/")).is_err()
+    assert Error.message(.InvalidArn { arn: "x", reason: "bad" }).contains("invalid AWS ARN")
+    assert Error.message(.InvalidUri { uri: "x", reason: "bad" }).contains("invalid URI")
+    assert Error.message(.InvalidResponse { message: "bad" }).contains("invalid AWS response")
+    assert Error.message(.MissingCredentials { message: "none" }).contains("AWS credentials error")
+}
+
+// ── Multi-Cloud URI Resolution Tests (`hf://`, `gs://`, `az://`, `abfs://`, `abfss://`, `r2://`)
+
+test "hugging face hf:// dataset revision model spaces and bearer token resolution" {
+    let cfg = AuthConfig { hf_token: "hf_secret_tok_123", ..AuthConfig.default() }
+
+    let .Some(ds) = resolve_cloud_uri("hf://datasets/HuggingFaceFW/fineweb/data/part-000.parquet", cfg) else {
+        assert false
+        return
+    }
+    assert ds.url == "https://huggingface.co/datasets/HuggingFaceFW/fineweb/resolve/main/data/part-000.parquet"
+    assert ds.auth_header == .Some("Bearer hf_secret_tok_123")
+    assert !ds.use_sigv4
+
+    let .Some(rev) = resolve_cloud_uri("hf://datasets/org/repo@v2.1/train/0000.parquet", cfg) else {
+        assert false
+        return
+    }
+    assert rev.url == "https://huggingface.co/datasets/org/repo/resolve/v2.1/train/0000.parquet"
+
+    let .Some(model) = resolve_cloud_uri("hf://meta-llama/Llama-3/config.json", AuthConfig.default()) else {
+        assert false
+        return
+    }
+    assert model.url == "https://huggingface.co/meta-llama/Llama-3/resolve/main/config.json"
+    assert model.auth_header.is_none()
+
+    let .Some(sp) = resolve_cloud_uri("hf://spaces/acme/demo@dev/app.py", AuthConfig.default()) else {
+        assert false
+        return
+    }
+    assert sp.url == "https://huggingface.co/spaces/acme/demo/resolve/dev/app.py"
+
+    assert resolve_cloud_uri("hf://datasets/onlyone/file.parquet", cfg).is_none()
+    assert resolve_cloud_uri("hf://datasets/org/repo@/file.parquet", cfg).is_none()
+}
+
+test "gcs gs:// resolution with oauth bearer token and s3-compatible hmac sigv4" {
+    let oauth_cfg = AuthConfig { gcs_oauth_token: "ya29.oauth-token", ..AuthConfig.default() }
+    let .Some(r1) = resolve_cloud_uri("gs://my-lake/events/2026/part-0.parquet", oauth_cfg) else {
+        assert false
+        return
+    }
+    assert r1.url == "https://storage.googleapis.com/my-lake/events/2026/part-0.parquet"
+    assert r1.auth_header == .Some("Bearer ya29.oauth-token")
+    assert !r1.use_sigv4
+
+    let hmac_creds = Credentials {
+        access_key_id: "GOOG1EEXAMPLEKEY"
+        secret_access_key: "gcs-hmac-secret-key"
+    }
+    let hmac_cfg = AuthConfig {
+        gcs_hmac_creds: .Some(hmac_creds.clone())
+        gcs_endpoint: "https://storage.googleapis.com/"
+        ..AuthConfig.default()
+    }
+    let .Some(r2) = resolve_cloud_uri("gs://my-lake/data.parquet", hmac_cfg) else {
+        assert false
+        return
+    }
+    assert r2.url == "https://storage.googleapis.com/my-lake/data.parquet"
+    assert r2.auth_header.is_none()
+    assert r2.use_sigv4
+    assert r2.sigv4_region == "auto"
+
+    let .Some(signed) = sign_cloud_sigv4(r2, "GET", "20261223T000000Z", hmac_creds) else {
+        assert false
+        return
+    }
+    assert signed.authorization.contains("/auto/s3/aws4_request")
+}
+
+test "azure az:// abfs:// abfss:// resolution with sas query token and bearer auth" {
+    let sas_cfg = AuthConfig {
+        azure_account: "contosodata"
+        azure_sas_token: "?sv=2022-11-02&ss=b&srt=o&sp=r&sig=abc123"
+        ..AuthConfig.default()
+    }
+    let .Some(az) = resolve_cloud_uri("az://analytics/warehouse/sales.parquet", sas_cfg) else {
+        assert false
+        return
+    }
+    assert az.url == "https://contosodata.blob.core.windows.net/analytics/warehouse/sales.parquet?sv=2022-11-02&ss=b&srt=o&sp=r&sig=abc123"
+    assert az.auth_header.is_none()
+    assert !az.use_sigv4
+
+    let bearer_cfg = AuthConfig {
+        azure_bearer_token: "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9"
+        ..AuthConfig.default()
+    }
+    let .Some(adls) = resolve_cloud_uri(
+        "abfss://lake@myacct.dfs.core.windows.net/silver/orders/part-1.parquet",
+        bearer_cfg,
+    ) else {
+        assert false
+        return
+    }
+    assert adls.url == "https://myacct.blob.core.windows.net/lake/silver/orders/part-1.parquet"
+    assert adls.auth_header == .Some("Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9")
+    assert !adls.use_sigv4
+
+    // Missing azure_account for bare az://container/path returns None
+    assert resolve_cloud_uri("az://analytics/file.parquet", AuthConfig.default()).is_none()
+}
+
+test "cloudflare r2:// resolution with sigv4 region auto and unsupported scheme rejection" {
+    let creds = Credentials {
+        access_key_id: "r2accesskey123"
+        secret_access_key: "r2secretkey456"
+    }
+    let cfg = AuthConfig {
+        r2_account_id: "acct9876543210"
+        r2_creds: .Some(creds.clone())
+        ..AuthConfig.default()
+    }
+    let .Some(r2) = resolve_cloud_uri("r2://warehouse/iceberg/v1.metadata.json", cfg) else {
+        assert false
+        return
+    }
+    assert r2.url == "https://acct9876543210.r2.cloudflarestorage.com/warehouse/iceberg/v1.metadata.json"
+    assert r2.auth_header.is_none()
+    assert r2.use_sigv4
+    assert r2.sigv4_region == "auto"
+
+    let .Some(signed) = sign_cloud_sigv4(r2, "GET", "20261223T000000Z", creds) else {
+        assert false
+        return
+    }
+    assert signed.host == "acct9876543210.r2.cloudflarestorage.com"
+    assert signed.authorization.contains("Credential=r2accesskey123/20261223/auto/s3/aws4_request")
+
+    assert parse_cloud_scheme("HF://org/repo/f") == .Some("hf")
+    assert parse_cloud_scheme("r2://b/k") == .Some("r2")
+    assert parse_cloud_scheme("s3://bucket/key").is_none()
+    assert resolve_cloud_uri("s3://bucket/key", cfg).is_none()
+    assert resolve_cloud_uri("r2://warehouse/key", AuthConfig.default()).is_none()
+}
+
+// ── Property-Based Tests (`verify.property`) ─────────────────────────────────
+
+priv fn draw_ident(mut t: std.Tape, max_len: u64) -> str {
+    let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789-_"
+    let n = t.uint_span(1, max_len)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        let idx = t.pick(alphabet.len())
+        out.push_byte(alphabet[idx])
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn is_lower_hex_64(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64 { return false }
+    for i in 0..64 {
+        let c = b[i]
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+test "pbt sigv4 determinism query and header order invariance and date encoding" {
+    verify.property(verify.TrialOptions { seed: 20261223, trials: 120, name: "sigv4_invariants" }) { mut t =>
+        let methods: [str; 4] = ["GET", "PUT", "HEAD", "POST"]
+        let method = methods[t.pick(4)].clone()
+        let svc = draw_ident(mut t, 10)
+        let reg = draw_ident(mut t, 12)
+        let host = "${draw_ident(mut t, 10)}.example.com"
+        let path = "/${draw_ident(mut t, 10)}/${draw_ident(mut t, 10)}"
+        let k1 = "a_${draw_ident(mut t, 6)}"
+        let v1 = draw_ident(mut t, 8)
+        let k2 = "b_${draw_ident(mut t, 6)}"
+        let v2 = draw_ident(mut t, 8)
+        let ts = t.uint_span(0, 4102444799)
+        let amz_date = format_amz_date(ts)
+        if amz_date.len() != 16 || amz_date.byte(8) != 'T' || amz_date.byte(15) != 'Z' {
+            return false
+        }
+
+        let creds = Credentials {
+            access_key_id: draw_ident(mut t, 16)
+            secret_access_key: draw_ident(mut t, 24)
+            session_token: if t.bool() { draw_ident(mut t, 16) } else { "" }
+        }
+        let payload = t.bytes(32)
+        let payload_sha = sha256_hex(payload.view_of())
+        if !is_lower_hex_64(payload_sha) { return false }
+
+        let s1 = sign_v4(
+            SigV4Request {
+                method: method.clone()
+                service: svc.clone()
+                aws_region: reg.clone()
+                host: host.clone()
+                path: path.clone()
+                query: "$k1=$v1&$k2=$v2"
+                payload_sha256: payload_sha.clone()
+                amz_date: amz_date.clone()
+                extra_headers: [("X-Meta-B", v2.clone()), ("X-Meta-A", v1.clone())]
+            },
+            creds,
+        )
+        let s2 = sign_v4(
+            SigV4Request {
+                method
+                service: svc
+                aws_region: reg
+                host
+                path
+                query: "$k2=$v2&$k1=$v1"
+                payload_sha256: payload_sha
+                amz_date
+                extra_headers: [("x-meta-a", v1), ("x-meta-b", v2)]
+            },
+            creds,
+        )
+        if s1 != s2 { return false }
+        if !s1.authorization.starts_with("AWS4-HMAC-SHA256 Credential=") { return false }
+        let .Some(sig_idx) = (try s1.authorization.find("Signature=")).ok() else { return false }
+        let sig_hex: str = {
+            let sv: view str = s1.authorization[(sig_idx + 10)..]
+            sv.to_owned()
+        }
+        if !is_lower_hex_64(sig_hex) { return false }
+
+        // Arbitrary UTF-8 percent-encoding never traps and never emits raw '/' when encode_slash is true.
+        let raw_utf8 = t.utf8(24)
+        let enc = aws_uri_encode(raw_utf8, true)
+        !enc.contains("/") && !enc.contains(" ")
+    }
+}
+
+test "pbt uri parsers never trap and valid cloud uris round-trip" {
+    verify.property(verify.TrialOptions { seed: 9001, trials: 120, name: "uri_parsing_safety" }) { mut t =>
+        let fuzz = t.utf8(48)
+        let cfg = AuthConfig {
+            hf_token: "tok"
+            gcs_hmac_creds: .Some(Credentials { access_key_id: "k", secret_access_key: "s" })
+            azure_account: "acct"
+            r2_account_id: "r2acct"
+            ..AuthConfig.default()
+        }
+        let _ = try S3Uri.parse(fuzz)
+        let _ = parse_cloud_scheme(fuzz)
+        let _ = resolve_cloud_uri(fuzz, cfg)
+        let _ = try S3TableBucketArn.parse(fuzz)
+
+        // Valid S3 URI round-trips bucket and key
+        let bucket = draw_ident(mut t, 12)
+        let key = "${draw_ident(mut t, 8)}/${draw_ident(mut t, 8)}.parquet"
+        let s3_schemes: [str; 3] = ["s3", "s3a", "s3n"]
+        let s3_scheme = s3_schemes[t.pick(3)].clone()
+        let .Ok(parsed_s3) = (try S3Uri.parse("$s3_scheme://$bucket/$key")) else { return false }
+        if parsed_s3.bucket != bucket || parsed_s3.key != key || parsed_s3.scheme != s3_scheme {
+            return false
+        }
+        let url = parsed_s3.to_http_url(S3UrlConfig { path_style: t.bool(), use_ssl: true })
+        if !url.starts_with("https://") || !url.contains(bucket) || !url.ends_with(key) {
+            return false
+        }
+
+        // Valid R2 and GCS HMAC URIs resolve and produce valid SigV4 headers
+        let .Some(r2_res) = resolve_cloud_uri("r2://$bucket/$key", cfg) else { return false }
+        if !r2_res.use_sigv4 || !r2_res.url.starts_with("https://") { return false }
+        let creds = Credentials { access_key_id: "AKIAEXAMPLE", secret_access_key: "secret" }
+        let .Some(signed) = sign_cloud_sigv4(r2_res, "GET", "20261223T000000Z", creds) else {
+            return false
+        }
+        signed.authorization.starts_with("AWS4-HMAC-SHA256 Credential=")
+    }
+}
+
+test "pbt xml and s3tables json parsers never trap on arbitrary bytes" {
+    verify.property(verify.TrialOptions { seed: 4242, trials: 120, name: "xml_json_fuzz_safety" }) { mut t =>
+        let raw = t.bytes(96)
+        let _ = parse_list_objects_v2_xml(raw.view_of())
+        let _ = try parse_initiate_multipart_upload_id(raw.view_of())
+        let _ = try parse_s3table_info_json(raw.view_of())
+        let _ = parse_s3tables_namespaces_json(raw.view_of())
+        let _ = parse_s3tables_list_tables_json(raw.view_of())
+
+        // Structured ListObjectsV2 round-trip with random key, size, and ETag
+        let key = "${draw_ident(mut t, 10)}/${draw_ident(mut t, 10)}"
+        let sz = t.uint_span(0, 1000000000)
+        let etag = draw_ident(mut t, 16)
+        let xml = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>$key</Key><Size>$sz</Size><ETag>&quot;$etag&quot;</ETag></Contents></ListBucketResult>"
+        let parsed = parse_list_objects_v2_xml(std.bytes.of_str(xml).view_of())
+        if parsed.is_truncated || parsed.objects.len() != 1 { return false }
+        if parsed.objects[0].key != key || parsed.objects[0].size != sz { return false }
+        if parsed.objects[0].etag != "\"$etag\"" { return false }
+
+        // Structured CreateMultipartUpload UploadId round-trip
+        let uid = draw_ident(mut t, 20)
+        let init_xml = "<InitiateMultipartUploadResult><UploadId>$uid</UploadId></InitiateMultipartUploadResult>"
+        let .Ok(got_uid) = (try parse_initiate_multipart_upload_id(std.bytes.of_str(init_xml).view_of())) else {
+            return false
+        }
+        got_uid == uid
+    }
+}

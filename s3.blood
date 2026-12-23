@@ -1,0 +1,233 @@
+namespace aws
+
+// ── S3 URI Parsing & HTTP URL Formatting ─────────────────────────────────────
+
+/// Parsed S3 URI (`s3://`, `s3a://`, or `s3n://`) split into normalized scheme, bucket, and key.
+@derive(Eq, Show)
+pub struct S3Uri {
+    pub raw: str
+    pub scheme: str
+    pub bucket: str
+    pub key: str
+}
+
+/// S3-compatible HTTP URL addressing configuration (AWS S3, MinIO, LocalStack, R2, etc.).
+@derive(Eq, Show)
+pub struct S3UrlConfig {
+    pub endpoint: str = ""
+    pub aws_region: str = ""
+    pub path_style: bool = true
+    pub use_ssl: bool = true
+}
+
+/// Parse an S3 URI (`s3://bucket/key`, `s3a://bucket/key`, or `s3n://bucket/key`).
+pub fn S3Uri.parse(raw: str) -> S3Uri fails { Error } {
+    let trimmed = raw.trim()
+    let .Some(sep_idx) = (try trimmed.find("://")).ok() else {
+        fail .InvalidUri { uri: raw.clone(), reason: "expected s3://, s3a://, or s3n:// scheme" }
+    }
+    let raw_scheme: str = {
+        let sv: view str = trimmed[0..sep_idx]
+        sv.to_owned()
+    }
+    let scheme = to_lower_ascii(raw_scheme)
+    if scheme != "s3" && scheme != "s3a" && scheme != "s3n" {
+        fail .InvalidUri { uri: raw.clone(), reason: "expected s3://, s3a://, or s3n:// scheme" }
+    }
+    let rest: str = {
+        let rv: view str = trimmed[(sep_idx + 3)..]
+        rv.to_owned()
+    }
+    if rest.is_empty() {
+        fail .InvalidUri { uri: trimmed, reason: "missing bucket name" }
+    }
+    let (bucket, key) = if (try rest.find("/")).ok() is .Some(slash) {
+        let b: str = {
+            let bv: view str = rest[0..slash]
+            bv.to_owned()
+        }
+        let k: str = {
+            let kv: view str = rest[(slash + 1)..]
+            kv.to_owned()
+        }
+        if b.is_empty() {
+            fail .InvalidUri { uri: trimmed, reason: "missing bucket name" }
+        }
+        (move b, move k)
+    } else {
+        (move rest, "")
+    }
+    S3Uri {
+        raw: trimmed
+        scheme
+        bucket
+        key
+    }
+}
+
+/// Format an `S3Uri` as an HTTP(S) URL suitable for `pkg/http` or SigV4 signing.
+/// Supports both path-style (`https://s3.amazonaws.com/<bucket>/<key>`) and
+/// virtual-hosted style (`https://<bucket>.s3.amazonaws.com/<key>`), plus custom endpoints.
+pub fn S3Uri.to_http_url(u: S3Uri, config: S3UrlConfig) -> str {
+    let proto = if config.use_ssl { "https" } else { "http" }
+    let ep = config.endpoint.trim()
+    if ep.is_empty() {
+        let aws_reg = config.aws_region.trim()
+        let s3_host = if aws_reg.is_empty() {
+            "s3.amazonaws.com"
+        } else {
+            "s3.$aws_reg.amazonaws.com"
+        }
+        if config.path_style {
+            "$proto://$s3_host/${u.bucket}/${u.key}"
+        } else {
+            "$proto://${u.bucket}.$s3_host/${u.key}"
+        }
+    } else {
+        let has_proto = ep.starts_with("http://") || ep.starts_with("https://")
+        let base = if has_proto { ep } else { "$proto://$ep" }
+        let end = base.len()
+        while end > 0 && base.byte(end - 1) == '/' {
+            end -= 1
+        }
+        let clean: str = {
+            let cv: view str = base[0..end]
+            cv.to_owned()
+        }
+        if config.path_style {
+            "$clean/${u.bucket}/${u.key}"
+        } else if clean.starts_with("https://") {
+            let rest: view str = clean[8..]
+            "https://${u.bucket}.$rest/${u.key}"
+        } else if clean.starts_with("http://") {
+            let rest: view str = clean[7..]
+            "http://${u.bucket}.$rest/${u.key}"
+        } else {
+            "$clean/${u.bucket}/${u.key}"
+        }
+    }
+}
+
+// ── Minimal Pure-Blood XML Helpers ───────────────────────────────────────────
+
+priv fn extract_xml_tag(xml: str, start_at: u64, tag: str) -> Option<(str, u64)> {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let a = (try xml.find_from(open, start_at)).ok() ?? return .None
+    let val_start = a + open.len()
+    let b = (try xml.find_from(close, val_start)).ok() ?? return .None
+    let slice: view str = xml[val_start..b]
+    .Some((slice.to_owned(), b + close.len()))
+}
+
+priv fn unescape_xml(s: str) -> str {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+// ── S3 ListObjectsV2 XML Parser ──────────────────────────────────────────────
+
+/// One object returned by an S3 `ListObjectsV2` XML response.
+@derive(Eq, Show)
+pub struct S3ListedObject {
+    pub key: str
+    pub size: u64
+    pub etag: str
+}
+
+/// Parsed S3 `ListObjectsV2` XML response.
+@derive(Eq, Show)
+pub struct ListObjectsV2Result {
+    pub objects: Vec<S3ListedObject>
+    pub common_prefixes: Vec<str>
+    pub is_truncated: bool
+    pub next_continuation_token: str
+}
+
+/// Parse an S3 `ListObjectsV2` XML response body cleanly with zero external XML dependencies.
+pub fn parse_list_objects_v2_xml(xml_bytes: [u8]) -> ListObjectsV2Result {
+    let xml = std.text.from_utf8_lossy(xml_bytes)
+    let objects: Vec<S3ListedObject> = []
+    let common_prefixes: Vec<str> = []
+
+    let is_truncated = if extract_xml_tag(xml, 0, "IsTruncated") is .Some((v, _)) {
+        v.trim() == "true"
+    } else {
+        false
+    }
+    let next_token = if extract_xml_tag(xml, 0, "NextContinuationToken") is .Some((v, _)) {
+        unescape_xml(v.trim())
+    } else {
+        ""
+    }
+
+    // Parse `<Contents>...</Contents>` blocks
+    let pos: u64 = 0
+    while extract_xml_tag(xml, pos, "Contents") is .Some((block, next_pos)) {
+        let key = if extract_xml_tag(block, 0, "Key") is .Some((k, _)) {
+            unescape_xml(k)
+        } else {
+            ""
+        }
+        let size: u64 = if extract_xml_tag(block, 0, "Size") is .Some((sv, _)) {
+            (try std.num.parse_u64(sv.trim())).ok() ?? 0
+        } else {
+            0
+        }
+        let etag = if extract_xml_tag(block, 0, "ETag") is .Some((ev, _)) {
+            unescape_xml(ev.trim())
+        } else {
+            ""
+        }
+        if !key.is_empty() {
+            objects.push(S3ListedObject { key, size, etag })
+        }
+        pos = next_pos
+    }
+
+    // Parse `<CommonPrefixes><Prefix>...</Prefix></CommonPrefixes>`
+    let ppos: u64 = 0
+    while extract_xml_tag(xml, ppos, "CommonPrefixes") is .Some((block, next_pos)) {
+        if extract_xml_tag(block, 0, "Prefix") is .Some((pv, _)) {
+            common_prefixes.push(unescape_xml(pv))
+        }
+        ppos = next_pos
+    }
+
+    ListObjectsV2Result {
+        objects
+        common_prefixes
+        is_truncated
+        next_continuation_token: next_token
+    }
+}
+
+// ── S3 Multipart Upload XML Helpers ──────────────────────────────────────────
+
+/// Extract `<UploadId>...</UploadId>` from an S3 `CreateMultipartUpload` XML response.
+pub fn parse_initiate_multipart_upload_id(xml_bytes: [u8]) -> str fails { Error } {
+    let xml = std.text.from_utf8_lossy(xml_bytes)
+    if extract_xml_tag(xml, 0, "UploadId") is .Some((uid, _)) {
+        let trimmed = unescape_xml(uid.trim())
+        if !trimmed.is_empty() { return trimmed }
+    }
+    fail .InvalidResponse { message: "S3 CreateMultipartUpload XML missing <UploadId>" }
+}
+
+/// Build an S3 `CompleteMultipartUpload` XML payload from `(part_number, etag)` pairs.
+pub fn build_complete_multipart_xml(parts: [(u64, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<CompleteMultipartUpload>")
+    for p in parts {
+        out.push_str("<Part><PartNumber>")
+        out.push_u64(p.0)
+        out.push_str("</PartNumber><ETag>")
+        out.push_str(p.1)
+        out.push_str("</ETag></Part>")
+    }
+    out.push_str("</CompleteMultipartUpload>")
+    out.to_str() ?? ""
+}
