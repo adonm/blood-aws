@@ -18,13 +18,13 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero runtime depen
 Add `aws` to your Blood package (targets Blood `v0.0.19`):
 
 ```sh
-blood pkg add --name aws github:adonm/blood-aws@v0.1.0
+blood pkg add --name aws github:adonm/blood-aws@v0.2.0
 ```
 
 Or add the dependency directly in `package.blood`:
 
 ```blood
-deps: [Dep { name: "aws", source: .Git { url: "https://github.com/adonm/blood-aws.git", tag: "v0.1.0" } }]
+deps: [Dep { name: "aws", source: .Git { url: "https://github.com/adonm/blood-aws.git", tag: "v0.2.0" } }]
 ```
 
 ## Usage
