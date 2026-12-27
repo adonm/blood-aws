@@ -15,7 +15,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero runtime depen
 
 ## Installation
 
-Add `aws` to your Blood package (targets Blood `v0.0.24`):
+Add `aws` to your Blood package (targets Blood `v0.0.25`):
 
 ```sh
 blood pkg add --name aws github:adonm/blood-aws@v0.2.0
