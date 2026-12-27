@@ -45,6 +45,116 @@ pub struct S3Secret {
     pub creds: Option<Credentials> = .None
 }
 
+// ── Credential Validation, Chain & Region Validation ─────────────────────────
+
+/// Return `true` when `creds` has non-empty access key ID and secret access key.
+pub fn Credentials.is_valid(c: Credentials) -> bool {
+    !c.access_key_id.trim().is_empty() && !c.secret_access_key.trim().is_empty()
+}
+
+/// Validate and trim a `Credentials` value, failing with `Error.MissingCredentials` when incomplete.
+pub fn Credentials.normalized(c: Credentials) -> Credentials fails { Error } {
+    let ak = c.access_key_id.trim()
+    let sk = c.secret_access_key.trim()
+    if ak.is_empty() || sk.is_empty() {
+        fail .MissingCredentials {
+            message: "access_key_id and secret_access_key are required"
+        }
+    }
+    Credentials {
+        access_key_id: ak.clone()
+        secret_access_key: sk.clone()
+        session_token: c.session_token.trim().clone()
+    }
+}
+
+/// Ordered AWS credential chain: explicit static credentials, then environment values, then profile.
+@derive(Eq, Show)
+pub struct CredentialChain {
+    pub explicit: Option<Credentials> = .None
+    pub env: Option<Credentials> = .None
+    pub profile: Option<Credentials> = .None
+}
+
+/// Build a credentials candidate from environment-style values (returns `.None` if access key or
+/// secret is missing).
+pub fn credentials_from_env_values(
+    access_key_id: str,
+    secret_access_key: str,
+    session_token: str,
+) -> Option<Credentials> {
+    let ak = access_key_id.trim()
+    let sk = secret_access_key.trim()
+    if ak.is_empty() || sk.is_empty() { return .None }
+    .Some(Credentials {
+        access_key_id: ak.clone()
+        secret_access_key: sk.clone()
+        session_token: session_token.trim().clone()
+    })
+}
+
+/// Construct a credential chain from optional explicit credentials plus environment/config values.
+pub fn CredentialChain.from_env(
+    explicit: Option<Credentials>,
+    env_access_key_id: str,
+    env_secret_access_key: str,
+    env_session_token: str,
+) -> CredentialChain {
+    CredentialChain {
+        explicit: explicit.clone()
+        env: credentials_from_env_values(env_access_key_id, env_secret_access_key, env_session_token)
+    }
+}
+
+/// Resolve the first valid credential source in precedence order: explicit, env, profile.
+pub fn CredentialChain.resolve(c: CredentialChain) -> Credentials fails { Error } {
+    if c.explicit is .Some(creds) { return creds.normalized()? }
+    if c.env is .Some(creds) { return creds.normalized()? }
+    if c.profile is .Some(creds) { return creds.normalized()? }
+    fail .MissingCredentials {
+        message: "no valid credentials in explicit, env, or profile credential chain"
+    }
+}
+
+/// Resolve a credential chain (alias for `CredentialChain.resolve`).
+pub fn resolve_credential_chain(c: CredentialChain) -> Credentials fails { Error } {
+    c.resolve()?
+}
+
+/// Return `true` when `region` is a syntactically valid AWS region name
+/// (for example `us-east-1`, `eu-central-2`, `us-gov-west-1`, `cn-north-1`, `ap-southeast-4`).
+pub fn is_valid_region(reg: str) -> bool {
+    let b: [u8] = reg
+    if b.len() < 4 || b.len() > 32 { return false }
+    if b[0] < 'a' || b[0] > 'z' { return false }
+    let last = b[b.len() - 1]
+    if last < '0' || last > '9' { return false }
+    let has_hyphen = false
+    let prev_hyphen = false
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+        if c == '-' {
+            if i == 0 || i == b.len() - 1 || prev_hyphen { return false }
+            has_hyphen = true
+            prev_hyphen = true
+        } else {
+            prev_hyphen = false
+        }
+    }
+    has_hyphen
+}
+
+/// Trim and validate an AWS region name, failing with `Error.InvalidRequest` when malformed.
+pub fn validate_region(reg: str) -> str fails { Error } {
+    let r = reg.trim()
+    if !is_valid_region(r) {
+        fail .InvalidRequest { reason: "invalid AWS region '$r'" }
+    }
+    r.clone()
+}
+
 // ── SigV4 Constants & Request/Header Types ───────────────────────────────────
 
 /// Precomputed SHA-256 hex digest of an empty request body (used for `HEAD` and `GET`).
@@ -148,29 +258,42 @@ pub fn sha256_hex(data: [u8]) -> str {
     std.enc.hex_32(std.crypto.sha256(data))
 }
 
+/// Return `true` for RFC 3986 unreserved bytes (`A-Z a-z 0-9 - . _ ~`).
+@inline
+priv fn is_uri_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+@inline
+priv fn push_percent_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hi = b >> 4u8
+    let lo = b & 0x0Fu8
+    out.push_byte('%')
+    out.push_byte(if hi < 10u8 { 48u8 + hi } else { 65u8 + hi - 10u8 })
+    out.push_byte(if lo < 10u8 { 48u8 + lo } else { 65u8 + lo - 10u8 })
+}
+
+priv fn uri_encode_bytes(b: [u8], encode_slash: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if is_uri_unreserved(c) || (!encode_slash && c == '/') {
+            out.push_byte(c)
+        } else {
+            push_percent_byte(mut out, c)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
 /// RFC 3986 / AWS SigV4 percent-encoding (`encode_slash = false` for URI paths,
 /// `true` for query parameters and S3 Tables ARNs).
 pub fn aws_uri_encode(s: str, encode_slash: bool) -> str {
-    let out = ""
-    if encode_slash {
-        std.enc.push_percent(mut out, s, .Component)
-        return out
-    }
     let b: [u8] = s
-    let seg_start: u64 = 0
-    for i in 0..b.len() {
-        if b[i] == '/' {
-            if i > seg_start {
-                std.enc.push_percent_bytes(mut out, b[seg_start..i], .Component)
-            }
-            out.push("/")
-            seg_start = i + 1
-        }
-    }
-    if seg_start < b.len() {
-        std.enc.push_percent_bytes(mut out, b[seg_start..b.len()], .Component)
-    }
-    out
+    uri_encode_bytes(b, encode_slash)
 }
 
 /// Format Unix epoch seconds into AWS SigV4 `YYYYMMDDTHHMMSSZ` UTC timestamp.
@@ -202,49 +325,88 @@ priv fn parse_raw_query_pairs(raw_query: str) -> Vec<(str, str)> {
     let q = raw_query.trim()
     let pairs: Vec<(str, str)> = []
     if q.is_empty() { return pairs }
-    let parts = q.split("&")
-    for p in parts {
-        if p.is_empty() { continue }
-        if (try p.find("=")).ok() is .Some(eq) {
-            let k: str = {
-                let kv: view str = p[0..eq]
-                kv.to_owned()
+    let b: [u8] = q
+    let start: u64 = 0
+    while start <= b.len() {
+        let end = if (try q.find_from("&", start)).ok() is .Some(amp) { amp } else { b.len() }
+        if end > start {
+            let eq_opt = (try q.find_from("=", start)).ok()
+            if eq_opt is .Some(eq) && eq < end {
+                let k: str = {
+                    let kv: view str = q[start..eq]
+                    kv.to_owned()
+                }
+                let v: str = {
+                    let vv: view str = q[(eq + 1)..end]
+                    vv.to_owned()
+                }
+                pairs.push((move k, move v))
+            } else {
+                let k: str = {
+                    let kv: view str = q[start..end]
+                    kv.to_owned()
+                }
+                pairs.push((move k, ""))
             }
-            let v: str = {
-                let vv: view str = p[(eq + 1)..]
-                vv.to_owned()
-            }
-            pairs.push((move k, move v))
-        } else {
-            pairs.push((p.clone(), ""))
         }
+        if end == b.len() { break }
+        start = end + 1
     }
     pairs
 }
 
-priv fn canonical_query_from_pairs(raw_pairs: [(str, str)]) -> str {
-    if raw_pairs.is_empty() { return "" }
-    let pairs: Vec<(str, str)> = Vec.with_capacity(raw_pairs.len())
-    for p in raw_pairs {
-        pairs.push((aws_uri_encode(p.0, true), aws_uri_encode(p.1, true)))
-    }
+priv fn canonical_query_from_encoded(move pairs: Vec<(str, str)>) -> str {
+    if pairs.is_empty() { return "" }
     pairs.sort_by { a, b =>
         let kc = a.0.cmp(b.0)
         if kc is .Equal { a.1.cmp(b.1) } else { kc }
     }
-    let out = std.bytes.Bytes.new()
+    let total: u64 = pairs.len()
+    for i in 0..pairs.len() {
+        total += pairs[i].0.len() + pairs[i].1.len() + 2
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
     for i in 0..pairs.len() {
         if i > 0 { out.push_byte('&') }
         out.push_str(pairs[i].0)
         out.push_byte('=')
         out.push_str(pairs[i].1)
     }
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn canonical_query_from_pairs(raw_pairs: [(str, str)]) -> str {
+    if raw_pairs.is_empty() { return "" }
+    let encoded: Vec<(str, str)> = Vec.with_capacity(raw_pairs.len())
+    for p in raw_pairs {
+        encoded.push((aws_uri_encode(p.0, true), aws_uri_encode(p.1, true)))
+    }
+    canonical_query_from_encoded(move encoded)
 }
 
 priv fn canonical_query_string(raw_query: str) -> str {
-    let raw_pairs = parse_raw_query_pairs(raw_query)
-    canonical_query_from_pairs(raw_pairs.view_of())
+    let q = raw_query.trim()
+    if q.is_empty() { return "" }
+    let b: [u8] = q
+    let encoded: Vec<(str, str)> = []
+    let start: u64 = 0
+    while start <= b.len() {
+        let end = if (try q.find_from("&", start)).ok() is .Some(amp) { amp } else { b.len() }
+        if end > start {
+            let eq_opt = (try q.find_from("=", start)).ok()
+            if eq_opt is .Some(eq) && eq < end {
+                encoded.push((
+                    uri_encode_bytes(b[start..eq], true),
+                    uri_encode_bytes(b[(eq + 1)..end], true),
+                ))
+            } else {
+                encoded.push((uri_encode_bytes(b[start..end], true), ""))
+            }
+        }
+        if end == b.len() { break }
+        start = end + 1
+    }
+    canonical_query_from_encoded(move encoded)
 }
 
 priv fn canonical_uri_path(path: str) -> str {
@@ -291,8 +453,12 @@ priv fn format_canonical_headers(mut hdrs: Vec<(str, str)>) -> (str, str) {
         let kc = a.0.cmp(b.0)
         if kc is .Equal { a.1.cmp(b.1) } else { kc }
     }
-    let canon_hdrs = std.bytes.Bytes.new()
-    let signed_list = std.bytes.Bytes.new()
+    let total: u64 = hdrs.len() * 16
+    for h in hdrs {
+        total += h.0.len() + h.1.len() + 2
+    }
+    let canon_hdrs = std.bytes.Bytes.with_capacity(total)
+    let signed_list = std.bytes.Bytes.with_capacity(hdrs.len() * 16)
     let i: u64 = 0
     let emitted: u64 = 0
     while i < hdrs.len() {
@@ -312,6 +478,47 @@ priv fn format_canonical_headers(mut hdrs: Vec<(str, str)>) -> (str, str) {
         emitted += 1
     }
     (canon_hdrs.to_str() ?? "", signed_list.to_str() ?? "")
+}
+
+priv fn canonical_request_hash(
+    method: str,
+    canon_path: str,
+    canon_query: str,
+    canon_hdrs_s: str,
+    signed_headers: str,
+    payload_sha: str,
+) -> str {
+    let canon_cap = method.len() + canon_path.len() + canon_query.len()
+        + canon_hdrs_s.len() + signed_headers.len() + payload_sha.len() + 5
+    let canon = std.bytes.Bytes.with_capacity(canon_cap)
+    canon.push_str(method)
+    canon.push_byte('\n')
+    canon.push_str(canon_path)
+    canon.push_byte('\n')
+    canon.push_str(canon_query)
+    canon.push_byte('\n')
+    canon.push_str(canon_hdrs_s)
+    canon.push_byte('\n')
+    canon.push_str(signed_headers)
+    canon.push_byte('\n')
+    canon.push_str(payload_sha)
+    sha256_hex(canon.view_of())
+}
+
+priv fn aws4_signature(
+    k_signing: [u8; 32],
+    amz_date: str,
+    scope: str,
+    canon_hash: str,
+) -> str {
+    let sts = std.bytes.Bytes.with_capacity(96 + scope.len())
+    sts.push_str("AWS4-HMAC-SHA256\n")
+    sts.push_str(amz_date)
+    sts.push_byte('\n')
+    sts.push_str(scope)
+    sts.push_byte('\n')
+    sts.push_str(canon_hash)
+    hex_lower_32(std.crypto.hmac_sha256(k_signing, sts.view_of()))
 }
 
 priv fn sign_v4_with_canonical_query(
@@ -353,19 +560,18 @@ priv fn sign_v4_with_canonical_query(
     }
     let (canon_hdrs_s, signed_headers) = format_canonical_headers(mut hdrs)
 
-    // Step 1: Canonical Request
-    let canon_req = "${req.method}\n$canon_path\n$canon_query\n$canon_hdrs_s\n$signed_headers\n$payload_sha"
-    let canon_req_bytes: [u8] = canon_req
-    let canon_hash = sha256_hex(canon_req_bytes)
-
-    // Step 2: String to Sign
+    // Steps 1-3: Canonical Request -> String to Sign -> Signature
+    let canon_hash = canonical_request_hash(
+        req.method,
+        canon_path,
+        canon_query,
+        canon_hdrs_s,
+        signed_headers,
+        payload_sha,
+    )
     let scope = "$date_stamp/${req.aws_region}/${req.service}/aws4_request"
-    let string_to_sign = "AWS4-HMAC-SHA256\n${req.amz_date}\n$scope\n$canon_hash"
-
-    // Step 3: Signing Key derivation & Signature
     let k_signing = derive_sigv4_key(creds, date_stamp, req.aws_region, req.service)
-    let sts_b: [u8] = string_to_sign
-    let signature = hex_lower_32(std.crypto.hmac_sha256(k_signing, sts_b))
+    let signature = aws4_signature(k_signing, req.amz_date, scope, canon_hash)
 
     let authorization =
         "AWS4-HMAC-SHA256 Credential=${creds.access_key_id}/$scope, SignedHeaders=$signed_headers, Signature=$signature"
@@ -384,7 +590,7 @@ priv fn sign_v4_with_canonical_query(
 /// Sign an HTTP request with AWS Signature Version 4 (`AWS4-HMAC-SHA256`) for `s3`, `s3tables`,
 /// or any AWS REST service using Blood's `std.crypto.sha256` and `std.crypto.hmac_sha256`.
 pub fn sign_v4(req: SigV4Request, creds: Credentials) -> SignedHeaders {
-    let canon_query = canonical_query_string(req.query)
+    let canon_query = if req.query.trim().is_empty() { "" } else { canonical_query_string(req.query) }
     sign_v4_with_canonical_query(req, canon_query, creds)
 }
 
@@ -457,13 +663,12 @@ pub fn presign_v4(req: PresignV4Request, creds: Credentials) -> PresignedUrl fai
     let (canon_hdrs_s, signed_headers) = format_canonical_headers(mut hdrs)
 
     let scope = "$date_stamp/$aws_region/$service/aws4_request"
-    let q_pairs: Vec<(str, str)> = [
-        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
-        ("X-Amz-Credential", "$access_key/$scope"),
-        ("X-Amz-Date", amz_date.clone()),
-        ("X-Amz-Expires", "${req.expires_secs}"),
-        ("X-Amz-SignedHeaders", signed_headers.clone()),
-    ]
+    let q_pairs: Vec<(str, str)> = Vec.with_capacity(8)
+    q_pairs.push(("X-Amz-Algorithm", "AWS4-HMAC-SHA256"))
+    q_pairs.push(("X-Amz-Credential", "$access_key/$scope"))
+    q_pairs.push(("X-Amz-Date", amz_date.clone()))
+    q_pairs.push(("X-Amz-Expires", "${req.expires_secs}"))
+    q_pairs.push(("X-Amz-SignedHeaders", signed_headers.clone()))
     let tok = creds.session_token.trim()
     if !tok.is_empty() {
         q_pairs.push(("X-Amz-Security-Token", move tok))
@@ -476,18 +681,17 @@ pub fn presign_v4(req: PresignV4Request, creds: Credentials) -> PresignedUrl fai
     let canon_query = canonical_query_from_pairs(q_pairs.view_of())
     let payload_sha = req.payload.to_header_value()
 
-    // Step 1: Canonical Request
-    let canon_req = "$method\n$canon_path\n$canon_query\n$canon_hdrs_s\n$signed_headers\n$payload_sha"
-    let canon_req_bytes: [u8] = canon_req
-    let canon_hash = sha256_hex(canon_req_bytes)
-
-    // Step 2: String to Sign
-    let string_to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$canon_hash"
-
-    // Step 3: Signing Key derivation & Signature
+    // Steps 1-3: Canonical Request -> String to Sign -> Signature
+    let canon_hash = canonical_request_hash(
+        method,
+        canon_path,
+        canon_query,
+        canon_hdrs_s,
+        signed_headers,
+        payload_sha,
+    )
     let k_signing = derive_sigv4_key(creds, date_stamp, aws_region, service)
-    let sts_b: [u8] = string_to_sign
-    let signature = hex_lower_32(std.crypto.hmac_sha256(k_signing, sts_b))
+    let signature = aws4_signature(k_signing, amz_date, scope, canon_hash)
 
     let final_query = "$canon_query&X-Amz-Signature=$signature"
     let url = "$scheme://$host$canon_path?$final_query"

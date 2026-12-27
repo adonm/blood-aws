@@ -1111,3 +1111,347 @@ test "sigv4 hex_lower_32 and aws_uri_encode rfc3986 path sub-delims" {
     assert aws_uri_encode("a/b:c", true) == "a%2Fb%3Ac"
     assert aws_uri_encode("/café/file.parquet", false) == "/caf%C3%A9/file.parquet"
 }
+
+test "aws timing microbenchmark sigv4 presign and list xml" {
+    let creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE"
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        session_token: "tok"
+    }
+    let b = std.bytes.Bytes.with_capacity(32768)
+    b.push_str("<ListBucketResult><IsTruncated>false</IsTruncated>")
+    for i in 0..100u64 {
+        b.push_str("<Contents><Key>events/2026/part-")
+        b.push_u64(i)
+        b.push_str(".parquet</Key><Size>1048576</Size><ETag>&quot;abc")
+        b.push_u64(i)
+        b.push_str("&quot;</ETag></Contents>")
+    }
+    b.push_str("</ListBucketResult>")
+    let xml_bytes = std.bytes.Bytes.into_vec(move b)
+
+    for _ in 0..20 {
+        let _ = sign_v4(SigV4Request {
+            method: "PUT"
+            service: "s3"
+            aws_region: "us-east-1"
+            host: "examplebucket.s3.amazonaws.com"
+            path: "/dir/object name.parquet"
+            query: "prefix=a/b&list-type=2&delimiter=/"
+            payload_sha256: UNSIGNED_PAYLOAD
+            amz_date: "20130524T000000Z"
+            extra_headers: [("X-Custom-B", "2"), ("x-custom-a", "1")]
+        }, creds)
+        let _ = try {
+            presign_v4(PresignV4Request {
+                method: "GET"
+                aws_region: "us-west-2"
+                host: "bucket.s3.us-west-2.amazonaws.com"
+                path: "/dir/object name.parquet"
+                query: "versionId=v1&response-content-disposition=attachment"
+                amz_date: "20130524T000000Z"
+                expires_secs: 3600
+                extra_headers: [("X-Custom", "1")]
+            }, creds)?
+        } catch {
+            Error.InvalidRequest { .. } | Error.InvalidArn { .. } | Error.InvalidUri { .. } | Error.InvalidResponse { .. } | Error.MissingCredentials { .. } => PresignedUrl { url: "", query: "", signature: "", signed_headers: "", expires_secs: 0 }
+        }
+        let _ = parse_list_objects_v2_xml(xml_bytes.view_of())
+    }
+    let iters: u64 = 500u64
+    let acc: u64 = 0u64
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        let s = sign_v4(SigV4Request {
+            method: "PUT"
+            service: "s3"
+            aws_region: "us-east-1"
+            host: "examplebucket.s3.amazonaws.com"
+            path: "/dir/object name.parquet"
+            query: "prefix=a/b&list-type=2&delimiter=/"
+            payload_sha256: UNSIGNED_PAYLOAD
+            amz_date: "20130524T000000Z"
+            extra_headers: [("X-Custom-B", "2"), ("x-custom-a", "1")]
+        }, creds)
+        acc = acc + s.authorization.len()
+    }
+    let t1 = std.perf.now_ns()
+    for _ in 0..iters {
+        let p = try {
+            presign_v4(PresignV4Request {
+                method: "GET"
+                aws_region: "us-west-2"
+                host: "bucket.s3.us-west-2.amazonaws.com"
+                path: "/dir/object name.parquet"
+                query: "versionId=v1&response-content-disposition=attachment"
+                amz_date: "20130524T000000Z"
+                expires_secs: 3600
+                extra_headers: [("X-Custom", "1")]
+            }, creds)?
+        } catch {
+            Error.InvalidRequest { .. } | Error.InvalidArn { .. } | Error.InvalidUri { .. } | Error.InvalidResponse { .. } | Error.MissingCredentials { .. } => PresignedUrl { url: "", query: "", signature: "", signed_headers: "", expires_secs: 0 }
+        }
+        acc = acc + p.url.len()
+    }
+    let t2 = std.perf.now_ns()
+    for _ in 0..100u64 {
+        let l = parse_list_objects_v2_xml(xml_bytes.view_of())
+        acc = acc + l.objects.len()
+    }
+    let t3 = std.perf.now_ns()
+    assert acc > 0u64
+    let _ = dbg(("sign_v4_ns", (t1 - t0) / iters))
+    let _ = dbg(("presign_v4_ns", (t2 - t1) / iters))
+    let _ = dbg(("list_xml_ns", (t3 - t2) / 100u64))
+    assert (t1 - t0) < 400_000_000_000u64
+}
+
+// ── SigV4 Official S3 Test Vectors & AWS Conformance Tests ───────────────────
+
+test "aws sigv4 official s3 put lifecycle list query and unsigned payload vectors" {
+    let creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE"
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    }
+    // Official S3 PUT Object vector (path includes '$' -> %24 in canonical URI)
+    let body = std.bytes.of_str("Welcome to Amazon S3.")
+    let put = sign_v4(
+        SigV4Request {
+            method: "PUT"
+            service: "s3"
+            aws_region: "us-east-1"
+            host: "examplebucket.s3.amazonaws.com"
+            path: "/test$$file.text"
+            amz_date: "20130524T000000Z"
+            payload: .Some(.Hashed(body))
+            extra_headers: [
+                ("Date", "Fri, 24 May 2013 00:00:00 GMT"),
+                ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+            ]
+        },
+        creds,
+    )
+    assert put.x_amz_content_sha256 == "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+    assert put.signed_headers == "date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class"
+    assert put.authorization.ends_with("Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd")
+
+    // Official S3 GET Bucket Lifecycle vector (bare query key canonicalizes as lifecycle=)
+    let lc = sign_v4(
+        SigV4Request {
+            method: "GET"
+            service: "s3"
+            aws_region: "us-east-1"
+            host: "examplebucket.s3.amazonaws.com"
+            path: "/"
+            query: "lifecycle"
+            amz_date: "20130524T000000Z"
+        },
+        creds,
+    )
+    assert lc.authorization.ends_with("Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543")
+
+    // Official S3 GET Bucket List Objects vector (query sorted)
+    let list = sign_v4(
+        SigV4Request {
+            method: "GET"
+            service: "s3"
+            aws_region: "us-east-1"
+            host: "examplebucket.s3.amazonaws.com"
+            path: "/"
+            query: "prefix=J&max-keys=2"
+            amz_date: "20130524T000000Z"
+        },
+        creds,
+    )
+    assert list.authorization.ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
+
+    // S3 unsigned payload sentinel with session token header.
+    let tok_creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE"
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        session_token: "FwoGZXIvYXdzEBYaDExampleToken"
+    }
+    let unsigned = sign_v4(
+        SigV4Request {
+            method: "PUT"
+            service: "s3"
+            aws_region: "us-west-2"
+            host: "bucket.s3.us-west-2.amazonaws.com"
+            path: "/stream/file.bin"
+            query: "uploadId=abc%2F123&partNumber=7"
+            amz_date: "20130524T000000Z"
+            payload: .Some(.Unsigned)
+        },
+        tok_creds,
+    )
+    assert unsigned.x_amz_content_sha256 == UNSIGNED_PAYLOAD
+    assert unsigned.x_amz_security_token == "FwoGZXIvYXdzEBYaDExampleToken"
+    assert unsigned.signed_headers
+        == "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+    assert unsigned.authorization.contains("/us-west-2/s3/aws4_request")
+
+    // Presigned URL includes session token and sorted query parameters.
+    let presigned = presign_v4(
+        PresignV4Request {
+            method: "GET"
+            aws_region: "us-west-2"
+            host: "bucket.s3.us-west-2.amazonaws.com"
+            path: "/my file.txt"
+            query: "z=last&a=first"
+            amz_date: "20130524T000000Z"
+            expires_secs: 900
+        },
+        tok_creds,
+    )?
+    assert presigned.url.contains("/my%20file.txt?")
+    assert presigned.query.contains("X-Amz-Security-Token=FwoGZXIvYXdzEBYaDExampleToken")
+    assert presigned.query.contains("a=first&z=last&")
+    assert presigned.query.contains("X-Amz-SignedHeaders=host")
+    assert is_lower_hex_64(presigned.signature)
+}
+
+test "aws credential chain validation region validation and endpoint dualstack fips resolution" {
+    // Credentials validation & normalized trimming
+    let ok_creds = Credentials {
+        access_key_id: " AKIAIOSFODNN7EXAMPLE "
+        secret_access_key: " secret "
+        session_token: " token "
+    }
+    assert ok_creds.is_valid()
+    let norm = ok_creds.normalized()?
+    assert norm.access_key_id == "AKIAIOSFODNN7EXAMPLE"
+    assert norm.secret_access_key == "secret"
+    assert norm.session_token == "token"
+    let bad_creds = Credentials { access_key_id: "", secret_access_key: "x" }
+    assert !bad_creds.is_valid()
+    assert (try bad_creds.normalized()).is_err()
+
+    // Environment helper and credential chain precedence: explicit > env > profile.
+    let env_creds = credentials_from_env_values(" ENVKEY ", " ENVSECRET ", " ENVTOK ")
+    assert env_creds == .Some(Credentials {
+        access_key_id: "ENVKEY"
+        secret_access_key: "ENVSECRET"
+        session_token: "ENVTOK"
+    })
+    assert credentials_from_env_values("", "x", "").is_none()
+    let explicit = Credentials { access_key_id: "EXPLICIT", secret_access_key: "EXSECRET" }
+    let profile = Credentials { access_key_id: "PROFILE", secret_access_key: "PROFSECRET" }
+    let with_explicit = CredentialChain { explicit: .Some(explicit), env: env_creds, profile: .Some(profile.clone()) }
+    assert with_explicit.resolve()?.access_key_id == "EXPLICIT"
+    let env_only = CredentialChain.from_env(.None, "ENVKEY", "ENVSECRET", "ENVTOK")
+    assert resolve_credential_chain(env_only)?.access_key_id == "ENVKEY"
+    let profile_only = CredentialChain { profile: .Some(profile.clone()) }
+    assert profile_only.resolve()?.access_key_id == "PROFILE"
+    let empty_chain = CredentialChain.from_env(.None, "", "", "")
+    assert (try empty_chain.resolve()).is_err()
+
+    // Region validation
+    assert is_valid_region("us-east-1")
+    assert is_valid_region("eu-central-2")
+    assert is_valid_region("us-gov-west-1")
+    assert is_valid_region("ap-southeast-4")
+    assert !is_valid_region("")
+    assert !is_valid_region("US-EAST-1")
+    assert !is_valid_region("us-east")
+    assert !is_valid_region("us--east-1")
+    assert !is_valid_region("us_east_1")
+    assert validate_region(" us-west-2 ")? == "us-west-2"
+    assert (try validate_region("invalid")).is_err()
+
+    // Endpoint resolution: dualstack, FIPS, virtual-hosted, path-style and custom endpoints
+    let ep_std = resolve_s3_endpoint("bucket", "key/file", S3UrlConfig { aws_region: "us-east-1" })
+    assert ep_std.scheme == "https"
+    assert ep_std.host == "s3.us-east-1.amazonaws.com"
+    assert ep_std.path == "/bucket/key/file"
+    assert ep_std.signing_region == "us-east-1"
+    assert !ep_std.dualstack && !ep_std.fips
+
+    let ep_dual = resolve_s3_endpoint(
+        "bucket",
+        "key/file",
+        S3UrlConfig { aws_region: "eu-west-1", path_style: false, dualstack: true },
+    )
+    assert ep_dual.host == "bucket.s3.dualstack.eu-west-1.amazonaws.com"
+    assert ep_dual.path == "/key/file"
+    assert ep_dual.dualstack && !ep_dual.fips
+
+    let ep_fips = resolve_s3_endpoint(
+        "bucket",
+        "key/file",
+        S3UrlConfig { aws_region: "us-gov-west-1", path_style: true, fips: true },
+    )
+    assert ep_fips.host == "s3-fips.us-gov-west-1.amazonaws.com"
+    assert ep_fips.path == "/bucket/key/file"
+
+    let ep_fips_dual = resolve_s3_endpoint(
+        "bucket",
+        "",
+        S3UrlConfig { aws_region: "us-east-1", path_style: false, dualstack: true, fips: true },
+    )
+    assert ep_fips_dual.host == "bucket.s3-fips.dualstack.us-east-1.amazonaws.com"
+    assert ep_fips_dual.path == "/"
+
+    let u = S3Uri.parse("s3://bucket/key/file")?
+    assert u.to_http_url(S3UrlConfig { aws_region: "eu-west-1", path_style: false, dualstack: true })
+        == "https://bucket.s3.dualstack.eu-west-1.amazonaws.com/key/file"
+    assert u.to_http_url(S3UrlConfig { aws_region: "us-east-1", path_style: false, fips: true })
+        == "https://bucket.s3-fips.us-east-1.amazonaws.com/key/file"
+    // Custom endpoints ignore dualstack/FIPS and preserve existing behavior.
+    let ep_custom = resolve_s3_endpoint(
+        "bucket",
+        "k",
+        S3UrlConfig { endpoint: "http://127.0.0.1:9000/base/", path_style: true, use_ssl: false, dualstack: true, fips: true },
+    )
+    assert ep_custom.scheme == "http"
+    assert ep_custom.host == "127.0.0.1:9000"
+    assert ep_custom.path == "/base/bucket/k"
+    assert ep_custom.dualstack == false && ep_custom.fips == false
+
+    // S3 Tables ARN validation / parsing and dualstack/FIPS control hosts.
+    let arn = S3TableBucketArn.parse("arn:aws:s3tables:us-east-1:123456789012:bucket/my-table")?
+    assert arn.partition == "aws"
+    assert arn.aws_region == "us-east-1"
+    assert arn.account_id == "123456789012"
+    assert arn.bucket_name == "my-table"
+    assert arn.control_host_with(S3TableHostOptions {}) == "s3tables.us-east-1.amazonaws.com"
+    assert arn.control_host_with(S3TableHostOptions { dualstack: true }) == "s3tables.dualstack.us-east-1.amazonaws.com"
+    assert arn.control_host_with(S3TableHostOptions { fips: true }) == "s3tables-fips.us-east-1.amazonaws.com"
+    assert arn.control_host_with(S3TableHostOptions { dualstack: true, fips: true }) == "s3tables-fips.dualstack.us-east-1.amazonaws.com"
+    assert (try S3TableBucketArn.parse("arn:evil:s3tables:us-east-1:123456789012:bucket/ok")).is_err()
+    assert (try S3TableBucketArn.parse("arn:aws:s3tables:US-EAST-1:123456789012:bucket/ok")).is_err()
+    assert (try S3TableBucketArn.parse("arn:aws:s3tables:us-east-1:12345:bucket/ok")).is_err()
+    assert (try S3TableBucketArn.parse("arn:aws:s3tables:us-east-1:abcdefghijkl:bucket/ok")).is_err()
+    assert (try S3TableBucketArn.parse("arn:aws:s3tables:us-east-1:123456789012:bucket/ab")).is_err()
+    assert (try S3TableBucketArn.parse("arn:aws:s3tables:us-east-1:123456789012:bucket/Bad_Name")).is_err()
+
+    let (dual_url, dual_sig) = build_s3tables_get_table_request_with_endpoint(
+        arn,
+        "ns",
+        "tbl",
+        "20130524T000000Z",
+        norm,
+        S3TablesEndpoint { dualstack: true },
+    )
+    assert dual_url.starts_with("https://s3tables.dualstack.us-east-1.amazonaws.com/get-table?")
+    assert dual_sig.host == "s3tables.dualstack.us-east-1.amazonaws.com"
+}
+
+test "s3 list xml fast path matches full xml scanner for common responses" {
+    let xml_str = r#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated><NextContinuationToken>tok&amp;1</NextContinuationToken><Contents><Key>events/a&amp;b.parquet</Key><Size>1048576</Size><ETag>&quot;abc123&quot;</ETag></Contents><Contents><Key>events/c.parquet</Key><Size>42</Size><ETag>&quot;def&quot;</ETag></Contents><CommonPrefixes><Prefix>events/2026/</Prefix></CommonPrefixes></ListBucketResult>"#
+    let bytes = std.bytes.of_str(xml_str)
+    let fast = parse_list_objects_v2_xml_fast(bytes.view_of())
+    assert fast.is_some()
+    let accelerated = parse_list_objects_v2_xml(bytes.view_of())
+    let reference = parse_list_objects_v2_xml_slow(bytes.view_of())
+    assert accelerated == reference
+    assert accelerated.objects.len() == 2
+    assert accelerated.next_continuation_token == "tok&1"
+    assert accelerated.objects[0].key == "events/a&b.parquet"
+    assert accelerated.objects[0].etag == "\"abc123\""
+    assert accelerated.common_prefixes == ["events/2026/"]
+
+    // Complex XML (namespaces/comments/CDATA) takes the fast-path fallback cleanly.
+    let complex = std.bytes.of_str(r#"<s3:ListBucketResult xmlns:s3="urn:x"><s3:Contents><s3:Key><![CDATA[a&b]]></s3:Key></s3:Contents></s3:ListBucketResult>"#)
+    assert parse_list_objects_v2_xml_fast(complex.view_of()).is_none()
+    assert parse_list_objects_v2_xml(complex.view_of()).objects.len() == 1
+}
