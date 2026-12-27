@@ -1200,9 +1200,16 @@ test "aws timing microbenchmark sigv4 presign and list xml" {
     }
     let t3 = std.perf.now_ns()
     assert acc > 0u64
+    let t4 = std.perf.now_ns()
+    for _ in 0..100u64 {
+        let l = parse_list_objects_v2_xml_slow(xml_bytes.view_of())
+        acc = acc + l.objects.len()
+    }
+    let t5 = std.perf.now_ns()
     let _ = dbg(("sign_v4_ns", (t1 - t0) / iters))
     let _ = dbg(("presign_v4_ns", (t2 - t1) / iters))
-    let _ = dbg(("list_xml_ns", (t3 - t2) / 100u64))
+    let _ = dbg(("list_xml_fast_ns", (t3 - t2) / 100u64))
+    let _ = dbg(("list_xml_slow_ns", (t5 - t4) / 100u64))
     assert (t1 - t0) < 400_000_000_000u64
 }
 
