@@ -140,58 +140,37 @@ pub struct SignedHeaders {
 
 /// Encode 32 raw bytes as 64 lowercase hexadecimal ASCII characters.
 pub fn hex_lower_32(digest: [u8; 32]) -> str {
-    let hex_chars = b"0123456789abcdef"
-    let out = std.bytes.Bytes.with_capacity(64)
-    for i in 0u64..32 {
-        let byte = digest[i]
-        out.push_byte(hex_chars[(byte >> 4).to_u64()])
-        out.push_byte(hex_chars[(byte & 0x0Fu8).to_u64()])
-    }
-    out.to_str() ?? ""
+    std.enc.hex_32(digest)
 }
 
 /// Compute lowercase hex SHA-256 digest of `data`.
 pub fn sha256_hex(data: [u8]) -> str {
-    hex_lower_32(std.crypto.sha256(data))
-}
-
-priv fn is_aws_unreserved(c: u8) -> bool {
-    (c >= 'A' && c <= 'Z')
-        || (c >= 'a' && c <= 'z')
-        || (c >= '0' && c <= '9')
-        || c == '-'
-        || c == '_'
-        || c == '.'
-        || c == '~'
+    std.enc.hex_32(std.crypto.sha256(data))
 }
 
 /// RFC 3986 / AWS SigV4 percent-encoding (`encode_slash = false` for URI paths,
 /// `true` for query parameters and S3 Tables ARNs).
 pub fn aws_uri_encode(s: str, encode_slash: bool) -> str {
-    let hex = b"0123456789ABCDEF"
+    let out = ""
+    if encode_slash {
+        std.enc.push_percent(mut out, s, .Component)
+        return out
+    }
     let b: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(b.len() + 16)
+    let seg_start: u64 = 0
     for i in 0..b.len() {
-        let c = b[i]
-        if is_aws_unreserved(c) || (!encode_slash && c == '/') {
-            out.push_byte(c)
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex[(c >> 4).to_u64()])
-            out.push_byte(hex[(c & 0x0Fu8).to_u64()])
+        if b[i] == '/' {
+            if i > seg_start {
+                std.enc.push_percent_bytes(mut out, b[seg_start..i], .Component)
+            }
+            out.push("/")
+            seg_start = i + 1
         }
     }
-    out.to_str() ?? s.clone()
-}
-
-priv fn to_lower_ascii(s: str) -> str {
-    let b: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(b.len())
-    for i in 0..b.len() {
-        let c = b[i]
-        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    if seg_start < b.len() {
+        std.enc.push_percent_bytes(mut out, b[seg_start..b.len()], .Component)
     }
-    out.to_str() ?? s.clone()
+    out
 }
 
 /// Format Unix epoch seconds into AWS SigV4 `YYYYMMDDTHHMMSSZ` UTC timestamp.
@@ -362,7 +341,7 @@ priv fn sign_v4_with_canonical_query(
         hdrs.push(("x-amz-security-token", creds.session_token.trim()))
     }
     for eh in req.extra_headers {
-        let k = to_lower_ascii(eh.0.trim())
+        let k = std.text.ascii_lower_str(eh.0.trim())
         if !k.is_empty()
             && k != "host"
             && k != "x-amz-date"
@@ -410,7 +389,7 @@ pub fn sign_v4(req: SigV4Request, creds: Credentials) -> SignedHeaders {
 }
 
 priv fn is_reserved_presign_query_key(k: str) -> bool {
-    let lk = to_lower_ascii(k)
+    let lk = std.text.ascii_lower_str(k)
     lk == "x-amz-algorithm"
         || lk == "x-amz-credential"
         || lk == "x-amz-date"
@@ -456,7 +435,7 @@ pub fn presign_v4(req: PresignV4Request, creds: Credentials) -> PresignedUrl fai
             message: "access_key_id and secret_access_key are required for presign_v4"
         }
     }
-    let scheme = to_lower_ascii(req.scheme.trim())
+    let scheme = std.text.ascii_lower_str(req.scheme.trim())
     if scheme != "https" && scheme != "http" {
         fail .InvalidRequest { reason: "scheme must be 'https' or 'http'" }
     }
@@ -470,7 +449,7 @@ pub fn presign_v4(req: PresignV4Request, creds: Credentials) -> PresignedUrl fai
     // Collect, lowercase, trim, and sort signed headers (`host` + caller extra headers).
     let hdrs: Vec<(str, str)> = [("host", host.clone())]
     for eh in req.extra_headers {
-        let k = to_lower_ascii(eh.0.trim())
+        let k = std.text.ascii_lower_str(eh.0.trim())
         if !k.is_empty() && k != "host" {
             hdrs.push((move k, eh.1.trim()))
         }

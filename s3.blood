@@ -30,7 +30,7 @@ pub fn S3Uri.parse(raw: str) -> S3Uri fails { Error } {
         let sv: view str = trimmed[0..sep_idx]
         sv.to_owned()
     }
-    let scheme = to_lower_ascii(raw_scheme)
+    let scheme = std.text.ascii_lower_str(raw_scheme)
     if scheme != "s3" && scheme != "s3a" && scheme != "s3n" {
         fail .InvalidUri { uri: raw.clone(), reason: "expected s3://, s3a://, or s3n:// scheme" }
     }
@@ -108,46 +108,79 @@ pub fn S3Uri.to_http_url(u: S3Uri, config: S3UrlConfig) -> str {
     }
 }
 
-// ── Minimal Pure-Blood XML Helpers ───────────────────────────────────────────
+// ── XML Scanner Helpers (`pkg/xml`) ──────────────────────────────────────────
 
-priv fn extract_xml_tag(xml: str, start_at: u64, tag: str) -> Option<(str, u64)> {
-    let open = "<$tag>"
-    let close = "</$tag>"
-    let a = (try xml.find_from(open, start_at)).ok() ?? return .None
-    let val_start = a + open.len()
-    let b = (try xml.find_from(close, val_start)).ok() ?? return .None
-    let slice: view str = xml[val_start..b]
-    .Some((slice.to_owned(), b + close.len()))
+priv fn new_xml_scanner(xml_bytes: [u8]) -> xml.Scanner {
+    let s = xml.Scanner.new()
+    s.push(xml_bytes)
+    s.finish()
+    s
 }
 
-priv fn extract_xml_tag_with_attrs(xml: str, start_at: u64, tag: str) -> Option<(str, u64)> {
-    if extract_xml_tag(xml, start_at, tag) is .Some(res) {
-        return .Some(res)
+/// Collect decoded text and literal CDATA inside an already-opened `tag` until its matching
+/// closing tag at relative depth 0. Returns `.None` on EOF or mismatched end tag.
+priv fn read_xml_text(mut s: xml.Scanner, tag: str) -> Option<str> fails { xml.Error } {
+    let out = std.bytes.Bytes.new()
+    let rel_depth: u64 = 0
+    loop {
+        let .Token { token } = s.next()? else { return .None }
+        let buf = s.buffer()
+        match token.kind {
+            .Text => if rel_depth == 0 { xml.decode_into(token.content(buf), mut out) }
+            .Cdata => if rel_depth == 0 { out.push_bytes(token.content(buf)) }
+            .StartTag => rel_depth += 1
+            .EndTag => {
+                if rel_depth == 0 {
+                    return if token.named(buf, tag) {
+                        .Some(std.bytes.Bytes.into_str_lossy(move out))
+                    } else {
+                        .None
+                    }
+                }
+                rel_depth -= 1
+            }
+            .EmptyTag | .Comment | .Pi | .Declaration => {}
+        }
     }
-    let open_prefix = "<$tag "
-    let close = "</$tag>"
-    let a = (try xml.find_from(open_prefix, start_at)).ok() ?? return .None
-    let gt = (try xml.find_from(">", a + open_prefix.len())).ok() ?? return .None
-    let val_start = gt + 1
-    let b = (try xml.find_from(close, val_start)).ok() ?? return .None
-    let slice: view str = xml[val_start..b]
-    .Some((slice.to_owned(), b + close.len()))
 }
 
-priv fn escape_xml(s: str) -> str {
-    s.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\"", "&quot;")
-        .replace("'", "&apos;")
+priv fn match_xml_field(token: xml.Token, buf: [u8], fields: [str]) -> Option<u64> {
+    for i in 0..fields.len() {
+        if token.named(buf, fields[i]) { return .Some(i) }
+    }
+    .None
 }
 
-priv fn unescape_xml(s: str) -> str {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+/// Scan direct child elements of an opened `parent_tag` until its matching closing tag.
+/// For each direct child whose local name matches `fields[idx]`, decodes its text/CDATA
+/// and invokes `on_field(idx, text)`. Unlisted child subtrees are skipped without allocating.
+/// Returns `true` if `parent_tag` closed with a matching end tag.
+priv fn scan_xml_fields(
+    mut s: xml.Scanner,
+    parent_tag: str,
+    fields: [str],
+    on_field: (u64, move str) -> (),
+) -> bool fails { xml.Error } {
+    let depth: u64 = 0
+    loop {
+        let .Token { token } = s.next()? else { return false }
+        match token.kind {
+            .StartTag => {
+                if depth == 0 && match_xml_field(token, s.buffer(), fields) is .Some(idx) {
+                    if read_xml_text(mut s, fields[idx])? is .Some(val) {
+                        on_field(idx, move val)
+                    }
+                } else {
+                    depth += 1
+                }
+            }
+            .EndTag => {
+                if depth == 0 { return token.named(s.buffer(), parent_tag) }
+                depth -= 1
+            }
+            _ => {}
+        }
+    }
 }
 
 // ── S3 ListObjectsV2 XML Parser ──────────────────────────────────────────────
@@ -169,61 +202,64 @@ pub struct ListObjectsV2Result {
     pub next_continuation_token: str
 }
 
-/// Parse an S3 `ListObjectsV2` XML response body cleanly with zero external XML dependencies.
+/// Parse an S3 `ListObjectsV2` XML response body using `pkg/xml`.
 pub fn parse_list_objects_v2_xml(xml_bytes: [u8]) -> ListObjectsV2Result {
-    let xml = std.text.from_utf8_lossy(xml_bytes)
+    let s = new_xml_scanner(xml_bytes)
     let objects: Vec<S3ListedObject> = []
     let common_prefixes: Vec<str> = []
+    let is_truncated = false
+    let next_token = ""
 
-    let is_truncated = if extract_xml_tag(xml, 0, "IsTruncated") is .Some((v, _)) {
-        v.trim() == "true"
-    } else {
-        false
-    }
-    let next_token = if extract_xml_tag(xml, 0, "NextContinuationToken") is .Some((v, _)) {
-        unescape_xml(v.trim())
-    } else {
-        ""
-    }
-
-    // Parse `<Contents>...</Contents>` blocks
-    let pos: u64 = 0
-    while extract_xml_tag(xml, pos, "Contents") is .Some((block, next_pos)) {
-        let key = if extract_xml_tag(block, 0, "Key") is .Some((k, _)) {
-            unescape_xml(k)
-        } else {
-            ""
+    try {
+        loop {
+            let .Token { token } = s.next()? else { break }
+            if !(token.kind is .StartTag) { continue }
+            let buf = s.buffer()
+            if token.named(buf, "IsTruncated") {
+                if read_xml_text(mut s, "IsTruncated")? is .Some(v) {
+                    is_truncated = v.trim() == "true"
+                }
+            } else if token.named(buf, "NextContinuationToken") {
+                if read_xml_text(mut s, "NextContinuationToken")? is .Some(v) {
+                    next_token = v.trim()
+                }
+            } else if token.named(buf, "Contents") {
+                let key = ""
+                let size: u64 = 0
+                let etag = ""
+                let closed = scan_xml_fields(mut s, "Contents", ["Key", "Size", "ETag"]) { idx, move v =>
+                    match idx {
+                        0 => key = v
+                        1 => size = (try std.num.parse_u64(v.trim())).ok() ?? 0
+                        _ => etag = v.trim()
+                    }
+                }?
+                if closed && !key.is_empty() {
+                    objects.push(S3ListedObject { key, size, etag })
+                }
+            } else if token.named(buf, "CommonPrefixes") {
+                let _ = scan_xml_fields(mut s, "CommonPrefixes", ["Prefix"]) { _, move pv =>
+                    common_prefixes.push(pv)
+                }?
+            }
         }
-        let size: u64 = if extract_xml_tag(block, 0, "Size") is .Some((sv, _)) {
-            (try std.num.parse_u64(sv.trim())).ok() ?? 0
-        } else {
-            0
+        ListObjectsV2Result {
+            objects
+            common_prefixes
+            is_truncated
+            next_continuation_token: next_token
         }
-        let etag = if extract_xml_tag(block, 0, "ETag") is .Some((ev, _)) {
-            unescape_xml(ev.trim())
-        } else {
-            ""
+    } catch {
+        xml.Error.Malformed { .. }
+        | xml.Error.Truncated { .. }
+        | xml.Error.TooLarge { .. }
+        | xml.Error.TooManyAttributes { .. }
+        | xml.Error.WrongState { .. } => ListObjectsV2Result {
+            objects
+            common_prefixes
+            is_truncated
+            next_continuation_token: next_token
         }
-        if !key.is_empty() {
-            objects.push(S3ListedObject { key, size, etag })
-        }
-        pos = next_pos
-    }
-
-    // Parse `<CommonPrefixes><Prefix>...</Prefix></CommonPrefixes>`
-    let ppos: u64 = 0
-    while extract_xml_tag(xml, ppos, "CommonPrefixes") is .Some((block, next_pos)) {
-        if extract_xml_tag(block, 0, "Prefix") is .Some((pv, _)) {
-            common_prefixes.push(unescape_xml(pv))
-        }
-        ppos = next_pos
-    }
-
-    ListObjectsV2Result {
-        objects
-        common_prefixes
-        is_truncated
-        next_continuation_token: next_token
     }
 }
 
@@ -231,11 +267,29 @@ pub fn parse_list_objects_v2_xml(xml_bytes: [u8]) -> ListObjectsV2Result {
 
 /// Extract `<UploadId>...</UploadId>` from an S3 `CreateMultipartUpload` XML response.
 pub fn parse_initiate_multipart_upload_id(xml_bytes: [u8]) -> str fails { Error } {
-    let xml = std.text.from_utf8_lossy(xml_bytes)
-    if extract_xml_tag(xml, 0, "UploadId") is .Some((uid, _)) {
-        let trimmed = unescape_xml(uid.trim())
-        if !trimmed.is_empty() { return trimmed }
+    let s = new_xml_scanner(xml_bytes)
+    let found: Option<str> = .None
+    try {
+        loop {
+            let .Token { token } = s.next()? else { break }
+            if token.kind is .StartTag && token.named(s.buffer(), "UploadId") {
+                if read_xml_text(mut s, "UploadId")? is .Some(uid) {
+                    let trimmed = uid.trim()
+                    if !trimmed.is_empty() {
+                        found = .Some(trimmed)
+                        break
+                    }
+                }
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. }
+        | xml.Error.Truncated { .. }
+        | xml.Error.TooLarge { .. }
+        | xml.Error.TooManyAttributes { .. }
+        | xml.Error.WrongState { .. } => fail .InvalidResponse { message: "invalid S3 CreateMultipartUpload XML" }
     }
+    if found is .Some(uid) { return uid }
     fail .InvalidResponse { message: "S3 CreateMultipartUpload XML missing <UploadId>" }
 }
 
@@ -247,7 +301,7 @@ pub fn build_complete_multipart_xml(parts: [(u64, str)]) -> str {
         out.push_str("<Part><PartNumber>")
         out.push_u64(p.0)
         out.push_str("</PartNumber><ETag>")
-        out.push_str(p.1)
+        xml.escape_text(mut out, p.1)
         out.push_str("</ETag></Part>")
     }
     out.push_str("</CompleteMultipartUpload>")
@@ -632,7 +686,7 @@ pub fn build_delete_objects_xml(keys: [str], quiet: bool) -> str {
     }
     for key in keys {
         out.push_str("<Object><Key>")
-        out.push_str(escape_xml(key))
+        xml.escape_text(mut out, key)
         out.push_str("</Key></Object>")
     }
     out.push_str("</Delete>")
@@ -641,73 +695,63 @@ pub fn build_delete_objects_xml(keys: [str], quiet: bool) -> str {
 
 /// Parse an S3 `DeleteObjects` (`<DeleteResult>`) XML response body into deleted keys and errors.
 pub fn parse_delete_objects_xml(xml_bytes: [u8]) -> DeleteObjectsResult {
-    let xml = std.text.from_utf8_lossy(xml_bytes)
+    let s = new_xml_scanner(xml_bytes)
     let deleted: Vec<S3DeletedObject> = []
     let errors: Vec<S3DeleteError> = []
 
-    let dpos: u64 = 0
-    while extract_xml_tag(xml, dpos, "Deleted") is .Some((block, next_pos)) {
-        let key = if extract_xml_tag(block, 0, "Key") is .Some((k, _)) {
-            unescape_xml(k)
-        } else {
-            ""
-        }
-        let version_id = if extract_xml_tag(block, 0, "VersionId") is .Some((v, _)) {
-            unescape_xml(v.trim())
-        } else {
-            ""
-        }
-        let delete_marker = if extract_xml_tag(block, 0, "DeleteMarker") is .Some((v, _)) {
-            v.trim() == "true"
-        } else {
-            false
-        }
-        let delete_marker_version_id =
-            if extract_xml_tag(block, 0, "DeleteMarkerVersionId") is .Some((v, _)) {
-                unescape_xml(v.trim())
-            } else {
-                ""
+    try {
+        loop {
+            let .Token { token } = s.next()? else { break }
+            if !(token.kind is .StartTag) { continue }
+            let buf = s.buffer()
+            if token.named(buf, "Deleted") {
+                let key = ""
+                let version_id = ""
+                let delete_marker = false
+                let delete_marker_version_id = ""
+                let fields: [str; 4] = ["Key", "VersionId", "DeleteMarker", "DeleteMarkerVersionId"]
+                let closed = scan_xml_fields(mut s, "Deleted", fields) { idx, move v =>
+                    match idx {
+                        0 => key = v
+                        1 => version_id = v.trim()
+                        2 => delete_marker = v.trim() == "true"
+                        _ => delete_marker_version_id = v.trim()
+                    }
+                }?
+                if closed && !key.is_empty() {
+                    deleted.push(S3DeletedObject {
+                        key
+                        version_id
+                        delete_marker
+                        delete_marker_version_id
+                    })
+                }
+            } else if token.named(buf, "Error") {
+                let key = ""
+                let version_id = ""
+                let code = ""
+                let message = ""
+                let closed = scan_xml_fields(mut s, "Error", ["Key", "VersionId", "Code", "Message"]) { idx, move v =>
+                    match idx {
+                        0 => key = v
+                        1 => version_id = v.trim()
+                        2 => code = v.trim()
+                        _ => message = v.trim()
+                    }
+                }?
+                if closed && (!key.is_empty() || !code.is_empty()) {
+                    errors.push(S3DeleteError { key, version_id, code, message })
+                }
             }
-        if !key.is_empty() {
-            deleted.push(S3DeletedObject {
-                key
-                version_id
-                delete_marker
-                delete_marker_version_id
-            })
         }
-        dpos = next_pos
+        DeleteObjectsResult { deleted, errors }
+    } catch {
+        xml.Error.Malformed { .. }
+        | xml.Error.Truncated { .. }
+        | xml.Error.TooLarge { .. }
+        | xml.Error.TooManyAttributes { .. }
+        | xml.Error.WrongState { .. } => DeleteObjectsResult { deleted, errors }
     }
-
-    let epos: u64 = 0
-    while extract_xml_tag(xml, epos, "Error") is .Some((block, next_pos)) {
-        let key = if extract_xml_tag(block, 0, "Key") is .Some((k, _)) {
-            unescape_xml(k)
-        } else {
-            ""
-        }
-        let version_id = if extract_xml_tag(block, 0, "VersionId") is .Some((v, _)) {
-            unescape_xml(v.trim())
-        } else {
-            ""
-        }
-        let code = if extract_xml_tag(block, 0, "Code") is .Some((c, _)) {
-            unescape_xml(c.trim())
-        } else {
-            ""
-        }
-        let message = if extract_xml_tag(block, 0, "Message") is .Some((m, _)) {
-            unescape_xml(m.trim())
-        } else {
-            ""
-        }
-        if !key.is_empty() || !code.is_empty() {
-            errors.push(S3DeleteError { key, version_id, code, message })
-        }
-        epos = next_pos
-    }
-
-    DeleteObjectsResult { deleted, errors }
 }
 
 // ── S3 XML Error Parser & Retryability Classification ────────────────────────
@@ -744,40 +788,60 @@ pub fn AwsErrorKind.is_retryable(k: AwsErrorKind) -> bool {
     }
 }
 
+priv fn find_xml_start_tag(mut s: xml.Scanner, tag: str) -> bool fails { xml.Error } {
+    loop {
+        let .Token { token } = s.next()? else { return false }
+        if token.kind is .StartTag && token.named(s.buffer(), tag) { return true }
+    }
+}
+
 /// Parse an AWS S3 `<Error>` XML response body into a structured `S3XmlError`.
 pub fn parse_s3_error_xml(xml_bytes: [u8]) -> S3XmlError fails { Error } {
-    let xml = std.text.from_utf8_lossy(xml_bytes)
-    let .Some((block, _)) = extract_xml_tag_with_attrs(xml, 0, "Error") else {
+    let s = new_xml_scanner(xml_bytes)
+    let has_code = false
+    let code = ""
+    let message = ""
+    let request_id = ""
+    let request_id_alt = ""
+    let host_id = ""
+
+    let closed = try {
+        if !find_xml_start_tag(mut s, "Error")? {
+            false
+        } else {
+            let fields: [str; 5] = ["Code", "Message", "RequestId", "RequestID", "HostId"]
+            scan_xml_fields(mut s, "Error", fields) { idx, move v =>
+                match idx {
+                    0 => { has_code = true; code = v.trim() }
+                    1 => message = v.trim()
+                    2 => request_id = v.trim()
+                    3 => request_id_alt = v.trim()
+                    _ => host_id = v.trim()
+                }
+            }?
+        }
+    } catch {
+        xml.Error.Malformed { .. }
+        | xml.Error.Truncated { .. }
+        | xml.Error.TooLarge { .. }
+        | xml.Error.TooManyAttributes { .. }
+        | xml.Error.WrongState { .. } => fail .InvalidResponse { message: "invalid S3 XML error response" }
+    }
+
+    if !closed {
         fail .InvalidResponse { message: "S3 XML error response missing <Error>" }
     }
-    let .Some((raw_code, _)) = extract_xml_tag(block, 0, "Code") else {
+    if !has_code {
         fail .InvalidResponse { message: "S3 XML error response missing <Code>" }
     }
-    let code = unescape_xml(raw_code.trim())
     if code.is_empty() {
         fail .InvalidResponse { message: "S3 XML error response has empty <Code>" }
     }
-    let message = if extract_xml_tag(block, 0, "Message") is .Some((m, _)) {
-        unescape_xml(m.trim())
-    } else {
-        ""
-    }
-    let request_id = if extract_xml_tag(block, 0, "RequestId") is .Some((r, _)) {
-        unescape_xml(r.trim())
-    } else if extract_xml_tag(block, 0, "RequestID") is .Some((r, _)) {
-        unescape_xml(r.trim())
-    } else {
-        ""
-    }
-    let host_id = if extract_xml_tag(block, 0, "HostId") is .Some((h, _)) {
-        unescape_xml(h.trim())
-    } else {
-        ""
-    }
+    let final_req_id = if !request_id.is_empty() { request_id } else { request_id_alt }
     S3XmlError {
         code
         message
-        request_id
+        request_id: final_req_id
         host_id
     }
 }

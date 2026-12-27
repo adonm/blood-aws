@@ -62,7 +62,7 @@ pub fn bearer_auth_header(token: str) -> Option<str> {
 pub fn parse_cloud_scheme(raw_uri: str) -> Option<str> {
     let trimmed = raw_uri.trim()
     let (raw_scheme, _) = split_first(trimmed, "://") ?? return .None
-    let scheme = to_lower_ascii(raw_scheme)
+    let scheme = std.text.ascii_lower_str(raw_scheme)
     if scheme == "hf" || scheme == "gs" || scheme == "az"
         || scheme == "abfs" || scheme == "abfss" || scheme == "r2"
     {
@@ -210,7 +210,7 @@ pub fn resolve_cloud_uri(raw_uri: str, config: AuthConfig) -> Option<ResolvedClo
     let trimmed = raw_uri.trim()
     let (raw_scheme, rest) = split_first(trimmed, "://") ?? return .None
     if rest.is_empty() { return .None }
-    let scheme = to_lower_ascii(raw_scheme)
+    let scheme = std.text.ascii_lower_str(raw_scheme)
     if scheme == "hf" {
         return resolve_hf(rest, config)
     }

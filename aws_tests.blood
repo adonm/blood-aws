@@ -386,14 +386,7 @@ priv fn draw_ident(mut t: std.Tape, max_len: u64) -> str {
 }
 
 priv fn is_lower_hex_64(s: str) -> bool {
-    let b: [u8] = s
-    if b.len() != 64 { return false }
-    for i in 0..64 {
-        let c = b[i]
-        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-        if !ok { return false }
-    }
-    true
+    s.len() == 64 && std.enc.is_lower_hex(s)
 }
 
 test "pbt sigv4 determinism query and header order invariance and date encoding" {
@@ -1034,7 +1027,9 @@ test "pbt delete_objects and s3_error xml fuzz safety and round-trip" {
         let xml_req = build_delete_objects_xml([k_raw.clone()], t.bool())
         if xml_req.contains("<Key>$k_raw</Key>") { return false }
 
-        let esc_k = escape_xml(k_raw)
+        let esc_buf = std.bytes.Bytes.new()
+        xml.escape_text(mut esc_buf, k_raw)
+        let esc_k = std.bytes.Bytes.into_str_lossy(move esc_buf)
         let del_resp = "<DeleteResult><Deleted><Key>$esc_k</Key></Deleted></DeleteResult>"
         let parsed_del = parse_delete_objects_xml(std.bytes.of_str(del_resp).view_of())
         if parsed_del.deleted.len() != 1 || parsed_del.deleted[0].key != k_raw { return false }
@@ -1046,4 +1041,73 @@ test "pbt delete_objects and s3_error xml fuzz safety and round-trip" {
         }
         parsed_err.code == code && parsed_err.message == k_raw
     }
+}
+
+test "s3 xml edge cases namespaces attributes cdata entities and escaping" {
+    // Namespaced ListObjectsV2 with top-level <Prefix>, nested <Owner>, attributes containing '>',
+    // CDATA, comments, numeric entities, and double-escaped entities (&amp;lt;, &amp;amp;).
+    let list_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<s3:ListBucketResult xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/">
+  <s3:Prefix>top-level/</s3:Prefix>
+  <s3:IsTruncated attr="a>b">true</s3:IsTruncated>
+  <s3:NextContinuationToken>tok&#38;1&#x2F;2</s3:NextContinuationToken>
+  <s3:Contents>
+    <s3:Key xml:space="preserve">a&amp;lt;b&amp;amp;c<!-- skip --><![CDATA[<&lt;>]]></s3:Key>
+    <s3:Size>42</s3:Size>
+    <s3:ETag>&quot;e1&quot;</s3:ETag>
+    <s3:Owner><s3:ID>123</s3:ID><s3:Key>ignored</s3:Key></s3:Owner>
+  </s3:Contents>
+  <s3:CommonPrefixes><s3:Prefix>events/2026/</s3:Prefix></s3:CommonPrefixes>
+</s3:ListBucketResult>"#
+    let listed = parse_list_objects_v2_xml(std.bytes.of_str(list_xml).view_of())
+    assert listed.is_truncated
+    assert listed.next_continuation_token == "tok&1/2"
+    assert listed.objects.len() == 1
+    assert listed.objects[0].key == "a&lt;b&amp;c<&lt;>"
+    assert listed.objects[0].size == 42
+    assert listed.objects[0].etag == "\"e1\""
+    assert listed.common_prefixes.len() == 1
+    assert listed.common_prefixes[0] == "events/2026/"
+
+    // Namespaced CreateMultipartUpload with attributes and CDATA; malformed XML fails cleanly.
+    let init_xml = r#"<s3:InitiateMultipartUploadResult xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/"><s3:UploadId tag="x>y"><![CDATA[up<1>&amp;]]></s3:UploadId></s3:InitiateMultipartUploadResult>"#
+    assert parse_initiate_multipart_upload_id(std.bytes.of_str(init_xml).view_of())? == "up<1>&amp;"
+    assert (try parse_initiate_multipart_upload_id(b"<InitiateMultipartUploadResult><UploadId>bad</Wrong></InitiateMultipartUploadResult>")).is_err()
+    assert (try parse_initiate_multipart_upload_id(b"<InitiateMultipartUploadResult><UploadId>unclosed")).is_err()
+
+    // build_complete_multipart_xml escapes XML text metacharacters while keeping quotes literal.
+    let complete = build_complete_multipart_xml([(1, "\"a&b<c>\"")])
+    assert complete
+        == "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"a&amp;b&lt;c&gt;\"</ETag></Part></CompleteMultipartUpload>"
+
+    // Namespaced DeleteResult with CDATA and numeric entities.
+    let del_xml = r#"<s3:DeleteResult xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/"><s3:Deleted><s3:Key><![CDATA[raw<&>key]]></s3:Key><s3:DeleteMarker>true</s3:DeleteMarker></s3:Deleted><s3:Error><s3:Key>k&#x26;1</s3:Key><s3:Code>SlowDown</s3:Code><s3:Message>a&amp;lt;b</s3:Message></s3:Error></s3:DeleteResult>"#
+    let del = parse_delete_objects_xml(std.bytes.of_str(del_xml).view_of())
+    assert del.deleted.len() == 1
+    assert del.deleted[0].key == "raw<&>key"
+    assert del.deleted[0].delete_marker
+    assert del.errors.len() == 1
+    assert del.errors[0].key == "k&1"
+    assert del.errors[0].message == "a&lt;b"
+
+    // Namespaced S3 Error with attribute containing '>', nested unknown element, CDATA, and malformed rejection.
+    let err_xml = r#"<s3:Error xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/" meta="a>b"><s3:Details><s3:Code>NestedIgnored</s3:Code></s3:Details><s3:Code>NoSuchKey</s3:Code><s3:Message><![CDATA[key <a&b>]]></s3:Message><s3:RequestId>R&#x31;</s3:RequestId></s3:Error>"#
+    let err = parse_s3_error_xml(std.bytes.of_str(err_xml).view_of())?
+    assert err.code == "NoSuchKey"
+    assert err.message == "key <a&b>"
+    assert err.request_id == "R1"
+    assert (try parse_s3_error_xml(b"<Error><Code>Unclosed</Code>")).is_err()
+    assert (try parse_s3_error_xml(b"<Error><Code>Bad</Wrong></Error>")).is_err()
+    assert (try parse_s3_error_xml(b"<Error><Code>Broken<!-- -- --></Code></Error>")).is_err()
+}
+
+test "sigv4 hex_lower_32 and aws_uri_encode rfc3986 path sub-delims" {
+    assert hex_lower_32(std.crypto.sha256(b"")) == EMPTY_PAYLOAD_SHA256
+    assert aws_uri_encode("", false) == ""
+    assert aws_uri_encode("/", false) == "/"
+    assert aws_uri_encode("//", false) == "//"
+    assert aws_uri_encode(r"/a:b@c!d$e&f'g(h)i*j+k,l;m=n/", false)
+        == "/a%3Ab%40c%21d%24e%26f%27g%28h%29i%2Aj%2Bk%2Cl%3Bm%3Dn/"
+    assert aws_uri_encode("a/b:c", true) == "a%2Fb%3Ac"
+    assert aws_uri_encode("/café/file.parquet", false) == "/caf%C3%A9/file.parquet"
 }
