@@ -1,0 +1,7 @@
+public_packages = ["aws"]
+
+[rules]
+new-access = "warn"
+untested-change = "warn"
+unused-variant = "warn"
+missing-suppression-reason = "warn"
