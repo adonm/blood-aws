@@ -1,5 +1,7 @@
 # blood-aws (`aws`)
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-aws.svg)](https://bloodpkg.org/pkg/adonm/blood-aws/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero FFI) **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)** request signer, **S3 URI & XML** helpers (`ListObjectsV2` and multipart uploads), **Amazon S3 Tables** ARN / control-plane / Iceberg REST catalog helpers, and **multi-cloud URI resolver** (`hf://`, `gs://`, `az://`, `abfs://`, `abfss://`, `r2://`).
 
 ## Features
