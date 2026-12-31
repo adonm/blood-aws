@@ -480,28 +480,30 @@ priv fn format_canonical_headers(mut hdrs: Vec<(str, str)>) -> (str, str) {
     (canon_hdrs.to_str() ?? "", signed_list.to_str() ?? "")
 }
 
-priv fn canonical_request_hash(
-    method: str,
-    canon_path: str,
-    canon_query: str,
-    canon_hdrs_s: str,
-    signed_headers: str,
-    payload_sha: str,
-) -> str {
-    let canon_cap = method.len() + canon_path.len() + canon_query.len()
-        + canon_hdrs_s.len() + signed_headers.len() + payload_sha.len() + 5
+priv struct CanonicalRequestParts {
+    method: str
+    canon_path: str
+    canon_query: str
+    canon_hdrs_s: str
+    signed_headers: str
+    payload_sha: str
+}
+
+priv fn canonical_request_hash(p: CanonicalRequestParts) -> str {
+    let canon_cap = p.method.len() + p.canon_path.len() + p.canon_query.len()
+        + p.canon_hdrs_s.len() + p.signed_headers.len() + p.payload_sha.len() + 5
     let canon = std.bytes.Bytes.with_capacity(canon_cap)
-    canon.push_str(method)
+    canon.push_str(p.method)
     canon.push_byte('\n')
-    canon.push_str(canon_path)
+    canon.push_str(p.canon_path)
     canon.push_byte('\n')
-    canon.push_str(canon_query)
+    canon.push_str(p.canon_query)
     canon.push_byte('\n')
-    canon.push_str(canon_hdrs_s)
+    canon.push_str(p.canon_hdrs_s)
     canon.push_byte('\n')
-    canon.push_str(signed_headers)
+    canon.push_str(p.signed_headers)
     canon.push_byte('\n')
-    canon.push_str(payload_sha)
+    canon.push_str(p.payload_sha)
     sha256_hex(canon.view_of())
 }
 
@@ -561,14 +563,14 @@ priv fn sign_v4_with_canonical_query(
     let (canon_hdrs_s, signed_headers) = format_canonical_headers(mut hdrs)
 
     // Steps 1-3: Canonical Request -> String to Sign -> Signature
-    let canon_hash = canonical_request_hash(
-        req.method,
-        canon_path,
-        canon_query,
-        canon_hdrs_s,
-        signed_headers,
-        payload_sha,
-    )
+    let canon_hash = canonical_request_hash(CanonicalRequestParts {
+        method: req.method.clone()
+        canon_path: canon_path.clone()
+        canon_query: canon_query.clone()
+        canon_hdrs_s: canon_hdrs_s.clone()
+        signed_headers: signed_headers.clone()
+        payload_sha: payload_sha.clone()
+    })
     let scope = "$date_stamp/${req.aws_region}/${req.service}/aws4_request"
     let k_signing = derive_sigv4_key(creds, date_stamp, req.aws_region, req.service)
     let signature = aws4_signature(k_signing, req.amz_date, scope, canon_hash)
@@ -682,14 +684,14 @@ pub fn presign_v4(req: PresignV4Request, creds: Credentials) -> PresignedUrl fai
     let payload_sha = req.payload.to_header_value()
 
     // Steps 1-3: Canonical Request -> String to Sign -> Signature
-    let canon_hash = canonical_request_hash(
-        method,
-        canon_path,
-        canon_query,
-        canon_hdrs_s,
-        signed_headers,
-        payload_sha,
-    )
+    let canon_hash = canonical_request_hash(CanonicalRequestParts {
+        method: method.clone()
+        canon_path: canon_path.clone()
+        canon_query: canon_query.clone()
+        canon_hdrs_s: canon_hdrs_s.clone()
+        signed_headers: signed_headers.clone()
+        payload_sha: payload_sha.clone()
+    })
     let k_signing = derive_sigv4_key(creds, date_stamp, aws_region, service)
     let signature = aws4_signature(k_signing, amz_date, scope, canon_hash)
 
