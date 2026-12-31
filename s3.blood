@@ -18,6 +18,35 @@ pub struct S3UrlConfig {
     pub aws_region: str = ""
     pub path_style: bool = true
     pub use_ssl: bool = true
+    pub dualstack: bool = false
+    pub fips: bool = false
+}
+
+/// Resolved S3 HTTP endpoint target (scheme, authority, raw path, signing region, and flags).
+@derive(Eq, Show)
+pub struct S3Endpoint {
+    pub scheme: str
+    pub host: str
+    pub path: str
+    pub signing_region: str
+    pub dualstack: bool
+    pub fips: bool
+}
+
+priv fn aws_s3_host(raw_region: str, dualstack: bool, fips: bool) -> str {
+    let reg = raw_region.trim()
+    if reg.is_empty() {
+        if fips && dualstack { return "s3-fips.dualstack.us-east-1.amazonaws.com" }
+        if fips { return "s3-fips.us-east-1.amazonaws.com" }
+        if dualstack { return "s3.dualstack.us-east-1.amazonaws.com" }
+        return "s3.amazonaws.com"
+    }
+    if fips {
+        if dualstack { return "s3-fips.dualstack.$reg.amazonaws.com" }
+        return "s3-fips.$reg.amazonaws.com"
+    }
+    if dualstack { return "s3.dualstack.$reg.amazonaws.com" }
+    "s3.$reg.amazonaws.com"
 }
 
 /// Parse an S3 URI (`s3://bucket/key`, `s3a://bucket/key`, or `s3n://bucket/key`).
@@ -72,12 +101,7 @@ pub fn S3Uri.to_http_url(u: S3Uri, config: S3UrlConfig) -> str {
     let proto = if config.use_ssl { "https" } else { "http" }
     let ep = config.endpoint.trim()
     if ep.is_empty() {
-        let aws_reg = config.aws_region.trim()
-        let s3_host = if aws_reg.is_empty() {
-            "s3.amazonaws.com"
-        } else {
-            "s3.$aws_reg.amazonaws.com"
-        }
+        let s3_host = aws_s3_host(config.aws_region, config.dualstack, config.fips)
         if config.path_style {
             "$proto://$s3_host/${u.bucket}/${u.key}"
         } else {
@@ -120,7 +144,7 @@ priv fn new_xml_scanner(xml_bytes: [u8]) -> xml.Scanner {
 /// Collect decoded text and literal CDATA inside an already-opened `tag` until its matching
 /// closing tag at relative depth 0. Returns `.None` on EOF or mismatched end tag.
 priv fn read_xml_text(mut s: xml.Scanner, tag: str) -> Option<str> fails { xml.Error } {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(32)
     let rel_depth: u64 = 0
     loop {
         let .Token { token } = s.next()? else { return .None }
@@ -202,11 +226,267 @@ pub struct ListObjectsV2Result {
     pub next_continuation_token: str
 }
 
-/// Parse an S3 `ListObjectsV2` XML response body using `pkg/xml`.
+priv fn xml_bytes_eq(buf: [u8], start: u64, len: u64, want: str) -> bool {
+    let w: [u8] = want
+    if len != w.len() { return false }
+    for i in 0..len {
+        if buf[start + i] != w[i] { return false }
+    }
+    true
+}
+
+priv fn decode_xml_entities_into(raw: [u8], mut out: std.bytes.Bytes) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] != '&' {
+            out.push_byte(raw[i])
+            i += 1
+            continue
+        }
+        let semi_opt = std.num.min(raw.len() - i, 12u64)
+        let j: u64 = i + 1
+        let end: u64 = if semi_opt > 1 { i + semi_opt } else { i + 1 }
+        let found: Option<u64> = .None
+        while j < end {
+            if raw[j] == ';' && found.is_none() { found = .Some(j) }
+            j += 1
+        }
+        let .Some(sc) = found else { return false }
+        let nlen = sc - (i + 1)
+        let tok = raw[(i + 1)..sc]
+        if nlen == 3 && xml_bytes_eq(tok, 0, nlen, "amp") {
+            out.push_byte('&')
+        } else if nlen == 2 && xml_bytes_eq(tok, 0, nlen, "lt") {
+            out.push_byte('<')
+        } else if nlen == 2 && xml_bytes_eq(tok, 0, nlen, "gt") {
+            out.push_byte('>')
+        } else if nlen == 4 && xml_bytes_eq(tok, 0, nlen, "quot") {
+            out.push_byte('"')
+        } else if nlen == 4 && xml_bytes_eq(tok, 0, nlen, "apos") {
+            out.push_byte('\'')
+        } else {
+            return false
+        }
+        i = sc + 1
+    }
+    true
+}
+
+/// Fast path for the common unprefixed S3 ListObjectsV2 XML envelope. Anything with
+/// namespaces, comments, CDATA, numeric entities, attributes on fields, or malformed
+/// nesting returns `.None` and is handled by the full `pkg/xml` scanner.
+priv fn parse_list_objects_v2_xml_fast(xml_bytes: [u8]) -> Option<ListObjectsV2Result> {
+    let n = xml_bytes.len()
+    if n == 0 { return .None }
+    let objects: Vec<S3ListedObject> = Vec.with_capacity(8)
+    let common_prefixes: Vec<str> = Vec.with_capacity(2)
+    let is_truncated = false
+    let next_token = ""
+    let stack: Vec<(u64, u64)> = Vec.with_capacity(16)
+    let root_seen = false
+    let contents_depth: u64 = 0
+    let common_depth: u64 = 0
+    let field_depth: u64 = 0
+    let field_kind: u8 = 0
+    let field_buf = std.bytes.Bytes.with_capacity(32)
+    let key = ""
+    let size: u64 = 0
+    let etag = ""
+    let pos: u64 = 0
+
+    while pos < n {
+        if xml_bytes[pos] != '<' {
+            let start = pos
+            while pos < n && xml_bytes[pos] != '<' { pos += 1 }
+            if field_depth > 0 && stack.len() == field_depth {
+                if !decode_xml_entities_into(xml_bytes[start..pos], mut field_buf) { return .None }
+            }
+            continue
+        }
+        if pos + 1 >= n { return .None }
+        let c1 = xml_bytes[pos + 1]
+        if c1 == '?' {
+            // Skip XML declaration / processing instruction.
+            pos += 2
+            let done = false
+            while pos + 1 < n {
+                if xml_bytes[pos] == '?' && xml_bytes[pos + 1] == '>' {
+                    pos += 2
+                    done = true
+                    break
+                }
+                pos += 1
+            }
+            if !done { return .None }
+            continue
+        }
+        if c1 == '!' { return .None }
+
+        if c1 == '/' {
+            let name_start = pos + 2
+            let end = name_start
+            while end < n && xml_bytes[end] != '>' { end += 1 }
+            if end >= n { return .None }
+            let name_end = end
+            while name_end > name_start && xml_bytes[name_end - 1] <= ' ' { name_end -= 1 }
+            let name_len = name_end - name_start
+            if stack.is_empty() { return .None }
+            let top_idx = stack.len() - 1
+            let ts = stack[top_idx].0
+            let tl = stack[top_idx].1
+            if tl != name_len { return .None }
+            let eq = for i in 0..tl {
+                if xml_bytes[ts + i] != xml_bytes[name_start + i] { break false }
+            } else { true }
+            if !eq { return .None }
+            stack.truncate(top_idx)
+            pos = end + 1
+            let depth = stack.len()
+
+            if field_depth > 0 && depth < field_depth {
+                let val = std.bytes.Bytes.into_str_lossy(move field_buf)
+                if field_kind == 1u8 {
+                    is_truncated = val.trim() == "true"
+                } else if field_kind == 2u8 {
+                    next_token = val.trim()
+                } else if field_kind == 3u8 {
+                    key = move val
+                } else if field_kind == 4u8 {
+                    size = (try std.num.parse_u64(val.trim())).ok() ?? 0
+                } else if field_kind == 5u8 {
+                    etag = val.trim()
+                } else {
+                    common_prefixes.push(move val)
+                }
+                field_buf = std.bytes.Bytes.with_capacity(32)
+                field_depth = 0
+                field_kind = 0
+            }
+
+            if stack.is_empty() {
+                if !root_seen || contents_depth != 0 || common_depth != 0 { return .None }
+                return .Some(ListObjectsV2Result {
+                    objects
+                    common_prefixes
+                    is_truncated
+                    next_continuation_token: next_token
+                })
+            }
+            if contents_depth > 0 && depth < contents_depth {
+                if !key.is_empty() {
+                    objects.push(S3ListedObject { key, size, etag })
+                }
+                key = ""
+                size = 0
+                etag = ""
+                contents_depth = 0
+            }
+            if common_depth > 0 && depth < common_depth {
+                common_depth = 0
+            }
+            continue
+        }
+
+        // Opening tag
+        let name_start = pos + 1
+        let name_end = name_start
+        while name_end < n {
+            let c = xml_bytes[name_end]
+            if c == '>' || c == '/' || c <= ' ' { break }
+            if c == ':' { return .None }
+            name_end += 1
+        }
+        if name_end == name_start || name_end >= n { return .None }
+        // Find the closing '>' of this start tag, respecting quoted attribute values.
+        let j = name_end
+        let quote: u8 = 0
+        let close = n
+        while j < n {
+            let c = xml_bytes[j]
+            if quote != 0u8 {
+                if c == quote { quote = 0u8 }
+            } else if c == '"' || c == '\'' {
+                quote = c
+            } else if c == '>' {
+                close = j
+                break
+            }
+            j += 1
+        }
+        if close >= n { return .None }
+        // Self-closing tags are left to the full scanner.
+        if close > name_end && xml_bytes[close - 1] == '/' { return .None }
+        let in_root = false
+        if stack.is_empty() {
+            if !xml_bytes_eq(xml_bytes, name_start, name_end - name_start, "ListBucketResult") {
+                return .None
+            }
+            root_seen = true
+            in_root = true
+        }
+        stack.push((name_start, name_end - name_start))
+        let depth = stack.len()
+        pos = close + 1
+
+        if in_root { continue }
+        if depth == 2u64 {
+            let nl = name_end - name_start
+            if xml_bytes_eq(xml_bytes, name_start, nl, "IsTruncated") && !is_truncated {
+                field_depth = depth
+                field_kind = 1u8
+                field_buf.clear()
+            } else if xml_bytes_eq(xml_bytes, name_start, nl, "NextContinuationToken") {
+                field_depth = depth
+                field_kind = 2u8
+                field_buf.clear()
+            } else if xml_bytes_eq(xml_bytes, name_start, nl, "Contents") {
+                contents_depth = depth
+                key = ""
+                size = 0
+                etag = ""
+            } else if xml_bytes_eq(xml_bytes, name_start, nl, "CommonPrefixes") {
+                common_depth = depth
+            }
+        } else if contents_depth > 0 && depth == contents_depth + 1u64 {
+            let nl = name_end - name_start
+            if xml_bytes_eq(xml_bytes, name_start, nl, "Key") {
+                field_depth = depth
+                field_kind = 3u8
+                field_buf.clear()
+            } else if xml_bytes_eq(xml_bytes, name_start, nl, "Size") {
+                field_depth = depth
+                field_kind = 4u8
+                field_buf.clear()
+            } else if xml_bytes_eq(xml_bytes, name_start, nl, "ETag") {
+                field_depth = depth
+                field_kind = 5u8
+                field_buf.clear()
+            }
+        } else if common_depth > 0 && depth == common_depth + 1u64 {
+            let nl = name_end - name_start
+            if xml_bytes_eq(xml_bytes, name_start, nl, "Prefix") {
+                field_depth = depth
+                field_kind = 6u8
+                field_buf.clear()
+            }
+        }
+    }
+    .None
+}
+
+/// Parse an S3 `ListObjectsV2` XML response body using a fast byte scanner for common
+/// responses and the full `pkg/xml` scanner for complex XML.
 pub fn parse_list_objects_v2_xml(xml_bytes: [u8]) -> ListObjectsV2Result {
+    if parse_list_objects_v2_xml_fast(xml_bytes) is .Some(res) {
+        return res
+    }
+    parse_list_objects_v2_xml_slow(xml_bytes)
+}
+
+priv fn parse_list_objects_v2_xml_slow(xml_bytes: [u8]) -> ListObjectsV2Result {
     let s = new_xml_scanner(xml_bytes)
-    let objects: Vec<S3ListedObject> = []
-    let common_prefixes: Vec<str> = []
+    let objects: Vec<S3ListedObject> = Vec.with_capacity(8)
+    let common_prefixes: Vec<str> = Vec.with_capacity(2)
     let is_truncated = false
     let next_token = ""
 
@@ -350,11 +630,9 @@ pub struct ListObjectsV2Options {
     pub max_keys: u64 = 0
 }
 
-priv fn resolve_s3_endpoint_target(
-    bucket: str,
-    key: str,
-    config: S3UrlConfig,
-) -> (str, str, str, str) {
+/// Resolve the S3 endpoint URL components (virtual-hosted or path-style, custom endpoints,
+/// dualstack and FIPS AWS endpoints) without performing I/O.
+pub fn resolve_s3_endpoint(bucket: str, key: str, config: S3UrlConfig) -> S3Endpoint {
     let proto = if config.use_ssl { "https" } else { "http" }
     let raw_reg = config.aws_region.trim()
     let signing_region = if raw_reg.is_empty() { "us-east-1" } else { raw_reg.clone() }
@@ -364,11 +642,7 @@ priv fn resolve_s3_endpoint_target(
     let host = ""
     let base_prefix = ""
     if ep.is_empty() {
-        let s3_host = if raw_reg.is_empty() {
-            "s3.amazonaws.com"
-        } else {
-            "s3.$raw_reg.amazonaws.com"
-        }
+        let s3_host = aws_s3_host(raw_reg, config.dualstack, config.fips)
         host = if config.path_style { s3_host } else { "$bucket.$s3_host" }
     } else {
         let end = ep.len()
@@ -415,7 +689,23 @@ priv fn resolve_s3_endpoint_target(
     } else {
         "$base_prefix/$key"
     }
-    (scheme, host, raw_path, signing_region)
+    S3Endpoint {
+        scheme
+        host
+        path: raw_path
+        signing_region
+        dualstack: config.dualstack && ep.is_empty()
+        fips: config.fips && ep.is_empty()
+    }
+}
+
+priv fn resolve_s3_endpoint_target(
+    bucket: str,
+    key: str,
+    config: S3UrlConfig,
+) -> (str, str, str, str) {
+    let resolved = resolve_s3_endpoint(bucket, key, config)
+    (resolved.scheme, resolved.host, resolved.path, resolved.signing_region)
 }
 
 priv fn build_signed_s3_request(

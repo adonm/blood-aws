@@ -12,6 +12,25 @@ pub struct S3TableBucketArn {
     pub bucket_name: str
 }
 
+/// Return whether `s` is a valid-looking S3 Tables bucket name.
+priv fn is_valid_table_bucket_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 3 || b.len() > 63 { return false }
+    let first = b[0]
+    let last = b[b.len() - 1]
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) { return false }
+    if !((last >= 'a' && last <= 'z') || (last >= '0' && last <= '9')) { return false }
+    let prev_dot = false
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.'
+        if !ok { return false }
+        if c == '.' && prev_dot { return false }
+        prev_dot = c == '.'
+    }
+    true
+}
+
 /// Parse an Amazon S3 Tables bucket ARN (`arn:aws:s3tables:us-east-1:123456789012:bucket/my-lake`).
 pub fn S3TableBucketArn.parse(raw: str) -> S3TableBucketArn fails { Error } {
     let trimmed = raw.trim()
@@ -28,6 +47,24 @@ pub fn S3TableBucketArn.parse(raw: str) -> S3TableBucketArn fails { Error } {
             reason: "expected arn:<partition>:s3tables:<region>:<account>:bucket/<name>"
         }
     }
+    let partition = parts[1]
+    if !(partition == "aws" || partition.starts_with("aws-")) {
+        fail .InvalidArn { arn: raw.clone(), reason: "partition must be aws or aws-*" }
+    }
+    let reg = parts[3]
+    if !is_valid_region(reg) {
+        fail .InvalidArn { arn: raw.clone(), reason: "invalid AWS region '$reg'" }
+    }
+    let account = parts[4]
+    if account.len() != 12 {
+        fail .InvalidArn { arn: raw.clone(), reason: "account id must be 12 digits" }
+    }
+    for i in 0..account.len() {
+        let c = account.byte(i)
+        if c < '0' || c > '9' {
+            fail .InvalidArn { arn: raw.clone(), reason: "account id must be 12 digits" }
+        }
+    }
     let res = parts[5]
     if !res.starts_with("bucket/") || res.len() <= 7 {
         fail .InvalidArn { arn: raw.clone(), reason: "resource must be bucket/<name>" }
@@ -36,11 +73,14 @@ pub fn S3TableBucketArn.parse(raw: str) -> S3TableBucketArn fails { Error } {
         let v: view str = res[7..]
         v.to_owned()
     }
+    if !is_valid_table_bucket_name(bname) {
+        fail .InvalidArn { arn: raw.clone(), reason: "invalid S3 Tables bucket name '$bname'" }
+    }
     S3TableBucketArn {
         raw: trimmed
-        partition: parts[1].clone()
-        aws_region: parts[3].clone()
-        account_id: parts[4].clone()
+        partition: partition.clone()
+        aws_region: reg.clone()
+        account_id: account.clone()
         bucket_name: move bname
     }
 }
@@ -50,23 +90,49 @@ pub fn S3TableBucketArn.control_host(a: S3TableBucketArn) -> str {
     "s3tables.${a.aws_region}.amazonaws.com"
 }
 
+/// Endpoint variant options for S3 Tables control-plane hosts.
+@derive(Copy, Eq, Show)
+pub struct S3TableHostOptions {
+    pub dualstack: bool = false
+    pub fips: bool = false
+}
+
+/// S3 Tables control-plane host with optional dualstack and FIPS endpoint variants.
+pub fn S3TableBucketArn.control_host_with(a: S3TableBucketArn, options: S3TableHostOptions) -> str {
+    if options.fips {
+        if options.dualstack { return "s3tables-fips.dualstack.${a.aws_region}.amazonaws.com" }
+        return "s3tables-fips.${a.aws_region}.amazonaws.com"
+    }
+    if options.dualstack { return "s3tables.dualstack.${a.aws_region}.amazonaws.com" }
+    a.control_host()
+}
+
 /// Optional endpoint and TLS override for S3 Tables Control Plane requests (e.g. local `floci` / LocalStack).
 @derive(Eq, Show)
 pub struct S3TablesEndpoint {
     pub endpoint: str = ""
     pub use_ssl: bool = true
+    pub dualstack: bool = false
+    pub fips: bool = false
 }
 
 priv fn resolve_s3tables_host_scheme(arn: S3TableBucketArn, ep: S3TablesEndpoint) -> (str, str) {
     let raw = ep.endpoint.trim()
     if raw.is_empty() {
-        return (if ep.use_ssl { "https" } else { "http" }, arn.control_host())
+        return (
+            if ep.use_ssl { "https" } else { "http" },
+            arn.control_host_with(S3TableHostOptions { dualstack: ep.dualstack, fips: ep.fips }),
+        )
     }
-    let clean = if raw.ends_with("/") {
-        let v: view str = raw[0..(raw.len() - 1)]
-        v.to_owned()
-    } else {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let clean = if end == raw.len() {
         raw
+    } else {
+        let v: view str = raw[0..end]
+        v.to_owned()
     }
     if clean.starts_with("https://") {
         let h: view str = clean[8..]
