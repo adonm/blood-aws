@@ -727,7 +727,11 @@ priv fn build_signed_s3_request(
     } else {
         "$scheme://$host$canon_path?$canon_query"
     }
-    let headers = sign_v4_with_canonical_query(
+    let q_vec: Vec<(str, str)> = Vec.with_capacity(query_pairs.len())
+    for qp in query_pairs {
+        q_vec.push((qp.0.clone(), qp.1.clone()))
+    }
+    let headers = sign_v4_with_pairs(
         SigV4Request {
             method: method.clone()
             service: "s3"
@@ -735,11 +739,11 @@ priv fn build_signed_s3_request(
             host: host.clone()
             path: raw_path
             query: ""
-            payload_sha256: payload.to_header_value()
+            payload: .Some(payload.clone())
             amz_date: amz_date.clone()
             extra_headers: extra_headers.clone()
         },
-        canon_query,
+        move q_vec,
         creds,
     )
     SignedS3Request {
